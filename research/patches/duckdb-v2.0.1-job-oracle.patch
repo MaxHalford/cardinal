@@ -1,0 +1,252 @@
+--- a/src/include/duckdb/optimizer/join_order/join_node.hpp
++++ b/src/include/duckdb/optimizer/join_order/join_node.hpp
+@@ -46,6 +46,12 @@
+ 	double cost;
+ 	//! Candidate output used when composing parent estimates and costs.
+ 	CardinalityValue cardinality {0};
++
++private:
++	friend class PlanEnumerator;
++	// Capture the tree whose cost was stored before any child memo entry changes.
++	string oracle_tree;
++	string oracle_predicates;
+ };
+ 
+ } // namespace duckdb
+--- a/src/include/duckdb/optimizer/join_order/plan_enumerator.hpp
++++ b/src/include/duckdb/optimizer/join_order/plan_enumerator.hpp
+@@ -39,6 +39,15 @@
+ 	const reference_map_t<JoinRelationSet, unique_ptr<DPJoinNode>> &GetPlans() const;
+ 
+ private:
++	string OracleTree(const DPJoinNode &node) const;
++	bool ForceOracleTree(const string &tree);
++	void OracleRecord(const string &record) const;
++	double OracleCost(const string &key);
++	string oracle_trace;
++	string oracle_force;
++	string oracle_cache;
++	unordered_map<string, double> oracle_values;
++
+ 	unique_ptr<DPJoinNode> CreateJoinTree(JoinRelationSet &set,
+ 	                                      const vector<reference<NeighborInfo>> &possible_connections, DPJoinNode &left,
+ 	                                      DPJoinNode &right);
+--- a/src/optimizer/join_order/plan_enumerator.cpp
++++ b/src/optimizer/join_order/plan_enumerator.cpp
+@@ -6,12 +6,115 @@
+ #include "duckdb/main/settings.hpp"
+ 
+ #include <cmath>
++#include <cstdlib>
++#include <fstream>
++#include <iomanip>
++#include <sstream>
+ 
+ namespace duckdb {
++
++static string JobOracleEnv(const char *name) {
++	auto value = std::getenv(name);
++	return value ? value : "";
++}
++
++static string JobOracleScore(double score) {
++	std::ostringstream output;
++	output << std::setprecision(std::numeric_limits<double>::max_digits10) << score;
++	return output.str();
++}
+ 
+ PlanEnumerator::PlanEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
+                                const QueryGraphEdges &query_graph)
+     : query_graph(query_graph), query_graph_manager(query_graph_manager), cost_model(cost_model) {
++	oracle_trace = JobOracleEnv("DUCKDB_JOB_TRACE");
++	oracle_force = JobOracleEnv("DUCKDB_JOB_FORCE");
++	oracle_cache = JobOracleEnv("DUCKDB_JOB_COSTS");
++	if (!oracle_cache.empty()) {
++		std::ifstream input(oracle_cache);
++		if (!input) {
++			throw IOException("Cannot open JOB oracle cache");
++		}
++		string key;
++		double cost;
++		while (input >> key) {
++			if (!(input >> cost) || !std::isfinite(cost) || cost < 0 || !oracle_values.emplace(key, cost).second) {
++				throw InvalidInputException("Invalid JOB oracle cache entry");
++			}
++		}
++		if (!input.eof()) {
++			throw InvalidInputException("Invalid JOB oracle cache format");
++		}
++	}
++}
++
++// Use stable relation occurrences and the concrete ordered tree currently in the memo.
++string PlanEnumerator::OracleTree(const DPJoinNode &node) const {
++	if (node.is_leaf) {
++		return to_string(node.set.relations[0].index);
++	}
++	return OracleTree(*plans.at(node.left_set)) + "," + OracleTree(*plans.at(node.right_set)) + ",+";
++}
++
++void PlanEnumerator::OracleRecord(const string &record) const {
++	if (oracle_trace.empty()) {
++		return;
++	}
++	std::ofstream output(oracle_trace, std::ios::app);
++	output << record << '\n';
++	if (!output) {
++		throw IOException("Cannot write JOB oracle trace");
++	}
++}
++
++double PlanEnumerator::OracleCost(const string &key) {
++	auto entry = oracle_values.find(key);
++	if (entry == oracle_values.end()) {
++		OracleRecord("miss\t" + key);
++		throw InvalidInputException("JOB oracle miss: " + key);
++	}
++	OracleRecord("hit\t" + key);
++	return entry->second;
++}
++
++// Build a single legal candidate at each split and use standard reconstruction.
++bool PlanEnumerator::ForceOracleTree(const string &tree) {
++	std::istringstream input(tree);
++	vector<reference<JoinRelationSet>> stack;
++	unordered_set<RelationIndex> leaves;
++	string token;
++	while (std::getline(input, token, ',')) {
++		if (token != "+") {
++			size_t end = 0;
++			auto id = std::stoull(token, &end);
++			if (end != token.size() || id >= query_graph_manager.relation_manager.NumRelations() ||
++			    !leaves.emplace(RelationIndex(id)).second) {
++				throw InvalidInputException("Invalid JOB tree leaf");
++			}
++			stack.emplace_back(query_graph_manager.set_manager.GetJoinRelation(RelationIndex(id)));
++			continue;
++		}
++		if (stack.size() < 2) {
++			throw InvalidInputException("Invalid JOB tree split");
++		}
++		auto &right = stack.back().get();
++		stack.pop_back();
++		auto &left = stack.back().get();
++		stack.pop_back();
++		auto &set = query_graph_manager.set_manager.Union(left, right);
++		auto candidate = CreateJoinTree(set, GetConnections(left, right), *plans.at(left), *plans.at(right));
++		if (!candidate) {
++			throw InvalidInputException("Illegal JOB tree split");
++		}
++		plans[set] = std::move(candidate);
++		stack.emplace_back(set);
++	}
++	if (stack.size() != 1 || !HasCompletePlan()) {
++		throw InvalidInputException("Incomplete JOB tree");
++	}
++	auto &root = *plans.at(stack.back());
++	OracleRecord("selected\tforced\t" + OracleTree(root) + "\t" + JobOracleScore(root.cost));
++	return true;
+ }
+ 
+ static vector<unordered_set<RelationIndex>> AddSuperSets(const vector<unordered_set<RelationIndex>> &current,
+@@ -183,10 +286,35 @@
+ 		return nullptr;
+ 	}
+ 	auto cardinality = cost_model.GetCardinalityEstimator().EstimateCardinality(set);
+-	auto cost = cost_model.ComputeCost(left, right, best_candidate->join_operator, cardinality.GetDouble());
++	double cost;
++	string tree;
++	string predicates;
++	if (!oracle_trace.empty() || !oracle_cache.empty()) {
++		tree = left.oracle_tree + "," + right.oracle_tree + ",+";
++		predicates = "(" + left.oracle_predicates + ";" + right.oracle_predicates + ")[";
++		predicates += to_string(best_candidate->generated_cross_product);
++		if (best_candidate->join_operator) {
++			predicates += "," + to_string(best_candidate->join_operator->index);
++			predicates += "," + to_string(static_cast<int>(best_candidate->join_operator->type));
++		}
++		for (auto &predicate : best_candidate->predicates) {
++			predicates += "," + to_string(predicate.get().GetIndex());
++		}
++		predicates += "]";
++	}
++	if (oracle_cache.empty()) {
++		cost = cost_model.ComputeCost(left, right, best_candidate->join_operator, cardinality.GetDouble());
++		if (!oracle_trace.empty()) {
++			OracleRecord("request\t" + tree + ":" + predicates + "\t" + JobOracleScore(cost));
++		}
++	} else {
++		cost = OracleCost(tree + ":" + predicates);
++	}
+ 	auto result = make_uniq<DPJoinNode>(set, best_candidate->join_operator, std::move(best_candidate->predicates),
+ 	                                    best_candidate->generated_cross_product, left.set, right.set, cost);
+ 	result->cardinality = cardinality;
++	result->oracle_tree = std::move(tree);
++	result->oracle_predicates = std::move(predicates);
+ 	return result;
+ }
+ 
+@@ -575,6 +703,11 @@
+ }
+ 
+ void PlanEnumerator::InitLeafPlans() {
++	if (!oracle_trace.empty()) {
++		for (auto &entry : query_graph_manager.relation_manager.relation_mapping) {
++			OracleRecord("binding\t" + to_string(entry.first.index) + "\t" + to_string(entry.second.index));
++		}
++	}
+ 	auto relation_stats = query_graph_manager.relation_manager.GetRelationStats();
+ 	auto &estimator = cost_model.GetCardinalityEstimator();
+ 	estimator.Initialize(relation_stats, query_graph_manager.GetJoinOperators());
+@@ -582,6 +715,9 @@
+ 		auto &relation_set = query_graph_manager.set_manager.GetJoinRelation(RelationIndex(i));
+ 		auto join_node = make_uniq<DPJoinNode>(relation_set);
+ 		join_node->cost = 0;
++		if (!oracle_trace.empty() || !oracle_cache.empty()) {
++			join_node->oracle_tree = to_string(i);
++		}
+ 		join_node->cardinality = estimator.EstimateCardinality(relation_set);
+ 		plans[relation_set] = std::move(join_node);
+ 	}
+@@ -591,6 +727,10 @@
+ // Moerkotte and Thomas Neumannn, see that paper for additional info/documentation bonus slides:
+ // https://db.in.tum.de/teaching/ws1415/queryopt/chapter3.pdf?lang=de
+ bool PlanEnumerator::SolveJoinOrder() {
++	if (!oracle_force.empty()) {
++		return ForceOracleTree(oracle_force);
++	}
++	string oracle_mode = "exact";
+ 	bool force_no_cross_product = Settings::Get<DebugForceNoCrossProductSetting>(query_graph_manager.context);
+ 	auto swap_to_approximate_threshold =
+ 	    Settings::Get<ApproximateJoinOrderThresholdSetting>(query_graph_manager.context);
+@@ -598,6 +738,7 @@
+ 	// first try to solve the join order exactly
+ 	bool solved;
+ 	if (query_graph_manager.relation_manager.NumRelations() >= swap_to_approximate_threshold) {
++		oracle_mode = "greedy_threshold";
+ 		solved = SolveJoinOrderApproximately();
+ 	} else {
+ 		auto completed_exactly = SolveJoinOrderExactly();
+@@ -605,6 +746,7 @@
+ 			completed_exactly = SolveJoinOrderExactly();
+ 		}
+ 		if (!completed_exactly || !HasCompletePlan()) {
++			oracle_mode = "greedy_fallback";
+ 			// Exact enumeration either reached its pair budget or could not connect the graph.
+ 			solved = SolveJoinOrderApproximately();
+ 		} else {
+@@ -637,6 +779,14 @@
+ 	if (force_no_cross_product && PlanUsesCrossProduct(*final_plan->second)) {
+ 		throw InvalidInputException("Query requires a cross-product, but 'force_no_cross_product' PRAGMA is enabled");
+ 	}
++	if (!oracle_trace.empty()) {
++		auto actual_tree = OracleTree(*final_plan->second);
++		if (actual_tree != final_plan->second->oracle_tree) {
++			OracleRecord("memo_mismatch\t" + final_plan->second->oracle_tree + "\t" + actual_tree);
++		}
++		OracleRecord("selected\t" + oracle_mode + "\t" + actual_tree + "\t" +
++		             JobOracleScore(final_plan->second->cost));
++	}
+ 	return true;
+ }
+ 
