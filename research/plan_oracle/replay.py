@@ -133,24 +133,29 @@ def replay_query(engine, sql, work, budget, trials, rng, request_output, ranking
             forced_plan, _, _ = engine.explain(sql, measurement_trace, tree=tree)
             if replay_plan != forced_plan:
                 raise RuntimeError("Forced replay winner differs from the selected physical plan")
-            confirmation = {"stock": [], "replay": []}
-            ranked = ranking.get("ranked_tree")
-            if ranked is not None:
-                confirmation["ranked"] = []
-            ranked = tuple(ranked) if ranked is not None else None
+            stock_id, replay_id = fingerprint(stock_plan), fingerprint(replay_plan)
+            representatives = {"stock": (stock_id, None), "replay": (replay_id, tree)}
+            if ranked := ranking.get("ranked_tree"):
+                ranked = tuple(ranked)
+                ranked_id = next(candidate["plan_id"] for candidate in ranking["candidates"]
+                                 if tuple(candidate["tree"]) == ranked)
+                representatives["ranked"] = (ranked_id, ranked)
+            confirmation = {role: [] for role in representatives}
             for _ in range(trials):
-                order = [("stock", None), ("replay", tree)]
-                if ranked is not None:
-                    order.append(("ranked", ranked))
+                order = list(representatives)
                 rng.shuffle(order)
                 results = {}
-                for role, candidate in order:
-                    results[role], samples = engine.measure(sql, candidate)
-                    confirmation[role].extend(samples)
-                if any(result != results["stock"] for result in results.values()):
+                for role in order:
+                    plan_id, candidate = representatives[role]
+                    if plan_id not in results:
+                        results[plan_id] = engine.measure(sql, candidate)
+                    confirmation[role].extend(results[plan_id][1])
+                if any(result != results[stock_id][0] for result, _ in results.values()):
                     raise RuntimeError("Replay winner returned a different result")
             return {"status": "ok", "search_mode": mode, "tree": tree, "requests": len(costs),
-                    "stock_plan": fingerprint(stock_plan), "replay_plan": fingerprint(replay_plan),
+                    "stock_plan": stock_id, "replay_plan": replay_id,
+                    "in_ranking_set": any(candidate["plan_id"] == replay_id
+                                          for candidate in ranking.get("candidates", [])),
                     "confirmation": confirmation, "replay_seconds": replay_seconds,
                     "memo_mismatch": any(event[0] == "memo_mismatch" for event in attempt),
                     "oracle_collection_seconds": measurement_seconds, "new_requests": sorted(exposed)}
@@ -169,7 +174,9 @@ def replay_query(engine, sql, work, budget, trials, rng, request_output, ranking
             plan, samples, consumer = measure_request(engine, query, tree, stock_tree, trials, measurement_trace)
         except (RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
             return {"status": "incomplete", "requests": len(costs), "blocking_request": key,
-                    "error": str(error), "new_requests": sorted(exposed)}
+                    "error": str(error), "new_requests": sorted(exposed),
+                    "replay_seconds": replay_seconds,
+                    "oracle_collection_seconds": measurement_seconds + perf_counter() - start}
         measurement_seconds += perf_counter() - start
         value = median(sample["seconds"] for sample in samples)
         costs[key] = value

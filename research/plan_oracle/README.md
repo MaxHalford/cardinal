@@ -68,3 +68,18 @@ The replay file reports budget exhaustion and requests exposed by cost changes.
 Replay preparation time includes process startup and tracing. The runtime
 samples measure prepared execution. The replay file and its request log
 provide the cost inputs for each pass.
+
+## Compare results
+
+Use `summarize.py ranking.jsonl per-query.csv --replay replay.jsonl` to
+compare the two passes. The expanded candidate set also includes the
+replay winner. The table keeps the original ranking result.
+
+Use `contexts.py ranking.jsonl contexts.jsonl` to identify possible
+subtree ranking reversals across parent trees. This screen uses the
+candidate timings. Retime each flagged pair before drawing conclusions.
+
+The first full run uses 16 candidate trees and three trials per query.
+The ranking process timeout is 15 seconds. Replay uses up to 64 cost
+requests per query and two trials per request, with a 12-second process
+timeout. The timeout covers preparation, warm-up and all timed executions.
