@@ -21,9 +21,10 @@ for source in data/imdb/*.parquet; do
 done | "$duckdb_cli" -no-agent -bail imdb.duckdb
 
 python3 /path/to/cardinal/research/plan_oracle/run.py \
-    "$duckdb_cli" imdb.duckdb "$job_queries" ranking.jsonl
+    "$duckdb_cli" imdb.duckdb "$job_queries" ranking.jsonl --timeout 15
 python3 /path/to/cardinal/research/plan_oracle/replay.py \
-    "$duckdb_cli" imdb.duckdb "$job_queries" ranking.jsonl replay.jsonl
+    "$duckdb_cli" imdb.duckdb "$job_queries" ranking.jsonl replay.jsonl \
+    --budget 64 --trials 2 --timeout 12
 ```
 
 The runner renames the reserved alias `at` to `at_`. It leaves the query
@@ -46,8 +47,9 @@ selects stock when it ties for the best score, then uses tree order.
 
 Each timing process prepares the query, runs one warm-up, then profiles the
 prepared executions. The runner uses one thread and an 8 GB memory limit.
-It records query elapsed time and peak temporary directory usage. IPC and
-query preparation are outside the timed interval.
+It records query elapsed time and peak temporary directory usage.
+The profiled interval excludes IPC and the initial PREPARE command.
+It includes any planning work DuckDB performs during EXECUTE.
 
 ## Cost replay
 
@@ -83,3 +85,30 @@ The first full run uses 16 candidate trees and three trials per query.
 The ranking process timeout is 15 seconds. Replay uses up to 64 cost
 requests per query and two trials per request, with a 12-second process
 timeout. The timeout covers preparation, warm-up and all timed executions.
+
+## Exact cardinality replay
+
+Apply [the cardinality patch](../patches/duckdb-v2.0.1-job-cardinality.patch)
+to the same DuckDB release. The cardinality patch also works with the cost patch applied.
+Build a separate CLI to preserve the measured-cost executable.
+
+```sh
+python3 /path/to/cardinal/research/plan_oracle/cardinality.py \
+    "$cardinality_cli" imdb.duckdb "$job_queries" cardinality.jsonl \
+    --budget 128 --trials 3 --timeout 12
+```
+
+This experiment replaces the output of the join-order cardinality estimator
+for each requested relation set. DuckDB retains the native cost formula
+and search policy. Scan and column statistics outside this estimator still
+use the native logic.
+
+The runner renders each count from the optimizer's trace of bound
+relations and predicates. It uses grouped counts to avoid storing
+individual join rows. On each replay, planning stops at the first missing
+count. The output records counts, the SQL that generated them, and all
+unresolved requests. The final pass must use an exact value for every
+in-scope request.
+
+Use the `--cardinality cardinality.jsonl` argument to include these results
+in the per-query comparison table.

@@ -29,9 +29,11 @@ def main():
     parser.add_argument("ranking", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--replay", type=Path)
+    parser.add_argument("--cardinality", type=Path)
     args = parser.parse_args()
     ranking = load(args.ranking)
     replay = load(args.replay)
+    cardinality = load(args.cardinality)
     with args.output.open("x", newline="") as output:
         writer = csv.writer(output)
         writer.writerow(["query", "ranking_status", "stock_search", "candidate_trees",
@@ -39,9 +41,13 @@ def main():
                          "native_over_ranked", "replay_status", "replay_search", "requests",
                          "new_requests", "replay_in_ranking_set", "stock_over_replay",
                          "replay_over_ranked", "stock_over_expanded_winner",
-                         "replay_seconds", "oracle_collection_seconds", "blocking_request"])
+                         "replay_seconds", "oracle_collection_seconds", "blocking_request",
+                         "cardinality_status", "cardinality_requests", "cardinality_plan_shape_changed",
+                         "stock_over_exact_cardinality",
+                         "cardinality_replay_seconds", "count_seconds", "cardinality_blocking_request"])
         for query, row in ranking.items():
             cost = replay.get(query, {})
+            cards = cardinality.get(query, {})
             expanded = max((value for role in ("stock", "ranked", "replay")
                             if (value := ratio(cost, "stock", role)) != ""), default="")
             writer.writerow([query, row["status"], row.get("search_mode"), row.get("candidate_count"),
@@ -51,7 +57,11 @@ def main():
                              len(cost.get("new_requests", [])), cost.get("in_ranking_set"),
                              ratio(cost, "stock", "replay"), ratio(cost, "replay", "ranked"),
                              expanded, cost.get("replay_seconds"),
-                             cost.get("oracle_collection_seconds"), cost.get("blocking_request")])
+                             cost.get("oracle_collection_seconds"), cost.get("blocking_request"),
+                             cards.get("status"), cards.get("requests"), cards.get("plan_shape_changed"),
+                             cards.get("stock_over_exact"),
+                             cards.get("replay_seconds"), cards.get("count_seconds"),
+                             cards.get("blocking_request")])
 
 
 if __name__ == "__main__":

@@ -17,7 +17,8 @@ from time import perf_counter
 
 
 QUERY_ID = re.compile(r"[0-9]+[a-z]\.sql")
-ORACLE_ENV = ("DUCKDB_JOB_TRACE", "DUCKDB_JOB_FORCE", "DUCKDB_JOB_COSTS")
+ORACLE_ENV = ("DUCKDB_JOB_TRACE", "DUCKDB_JOB_FORCE", "DUCKDB_JOB_COSTS",
+              "DUCKDB_CE_TRACE", "DUCKDB_CE_INJECT", "DUCKDB_CE_STRICT")
 
 
 def leaves(tree):
@@ -103,7 +104,7 @@ class Engine:
         self.settings = f"SET threads=1; SET memory_limit={sql_string(memory)};\n"
         self.timeout = timeout
 
-    def run(self, sql, *, tree=None, trace=None, costs=None):
+    def run(self, sql, *, tree=None, trace=None, costs=None, counts=None, count_trace=None):
         env = {key: value for key, value in os.environ.items() if key not in ORACLE_ENV}
         if tree is not None:
             env["DUCKDB_JOB_FORCE"] = ",".join(tree)
@@ -112,6 +113,12 @@ class Engine:
             env["DUCKDB_JOB_TRACE"] = str(trace)
         if costs is not None:
             env["DUCKDB_JOB_COSTS"] = str(costs)
+        if count_trace is not None:
+            count_trace.write_text("")
+            env["DUCKDB_CE_TRACE"] = str(count_trace)
+        if counts is not None:
+            env["DUCKDB_CE_INJECT"] = str(counts)
+            env["DUCKDB_CE_STRICT"] = "1"
         return subprocess.run(self.command, input=self.settings + ".mode json\n" + sql + "\n",
                               env=env, text=True, capture_output=True, timeout=self.timeout)
 
@@ -132,11 +139,11 @@ class Engine:
             raise RuntimeError(f"Expected one join optimizer result, got {len(selected)}")
         return plan, selected[0], events
 
-    def measure(self, sql, tree, count=1, *, settings=""):
+    def measure(self, sql, tree, count=1, *, settings="", counts=None, count_trace=None):
         executions = "EXECUTE job_query;\n" * count
         process = self.check(self.run(
             f"{settings}\nPREPARE job_query AS {sql}\nEXECUTE job_query;\n"
-            f"SET enable_profiling='json';\n{executions}", tree=tree,
+            f"SET enable_profiling='json';\n{executions}", tree=tree, counts=counts, count_trace=count_trace,
         ))
         results = decode_json(process.stdout)
         profiles = decode_json(process.stderr)
