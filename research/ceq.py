@@ -19,10 +19,6 @@ import sys
 import threading
 import time
 
-import duckdb
-import sqlglot
-from sqlglot import exp
-
 # The research directory, and the repository with the extension and DuckDB builds.
 RESEARCH = pathlib.Path(__file__).parent
 ROOT = RESEARCH.parent
@@ -207,6 +203,8 @@ def build(out):
 
 def run_count(con, sql):
     """(count, seconds), or (None, seconds) on timeout."""
+    import duckdb
+
     timer = threading.Timer(TIMEOUT, con.interrupt)
     start = time.time()
     timer.start()
@@ -219,6 +217,8 @@ def run_count(con, sql):
 
 
 def truth(db, out):
+    import duckdb
+
     out = pathlib.Path(out)
     cache_path = out / "truth_cache.jsonl"
     cache = {r["sql"]: r for r in read_jsonl(cache_path)} if cache_path.exists() else {}
@@ -251,6 +251,9 @@ def truth(db, out):
 
 def count_query(sql):
     """Replace the SELECT list by COUNT(*), or None if that changes the row count."""
+    import sqlglot
+    from sqlglot import exp
+
     tree = sqlglot.parse_one(sql, read="duckdb")
     if not isinstance(tree, exp.Select) or tree.args.get("group") or tree.args.get("distinct"):
         return None
@@ -258,6 +261,8 @@ def count_query(sql):
 
 
 def check(db, out):
+    import duckdb
+
     out = pathlib.Path(out)
     queries = read_jsonl(out / "queries.jsonl")
     questions = read_jsonl(out / "questions.jsonl")
