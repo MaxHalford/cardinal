@@ -85,6 +85,11 @@ class InnerJoinQuery:
         return f"SELECT {', '.join(projected) or 'COUNT(*)'} FROM {stack[0][0]}{where(local_filters)};"
 
 
+def score(record):
+    value = record["cost_seconds"]
+    return sys.float_info.max if value is None else value
+
+
 def measure_request(engine, query, tree, stock_tree, trials, trace, previous):
     if leaves(tree) == leaves(stock_tree):
         plan, _, _ = engine.explain(query.sql, trace, tree=tree)
@@ -98,9 +103,14 @@ def measure_request(engine, query, tree, stock_tree, trials, trace, previous):
 
     plan_id = fingerprint(plan)
     if previous and previous["physical_plan"] == plan_id and previous["consumer"] == consumer:
-        return plan_id, previous["samples"], consumer, sql, True
-    _, samples = engine.measure(sql, forced, trials, settings=settings)
-    return plan_id, samples, consumer, sql, False
+        return plan_id, previous["samples"], consumer, sql, True, previous.get("infeasible")
+    try:
+        _, samples = engine.measure(sql, forced, trials, settings=settings)
+    except RuntimeError as error:
+        if "Out of Memory Error" not in str(error):
+            raise
+        return plan_id, [], consumer, sql, False, str(error)
+    return plan_id, samples, consumer, sql, False, None
 
 
 def replay_query(engine, sql, work, budget, trials, rng, request_output, ranking, seed_answers, old_measurements):
@@ -108,7 +118,8 @@ def replay_query(engine, sql, work, budget, trials, rng, request_output, ranking
     trace = work / "trace.tsv"
     measurement_trace = work / "measurement.tsv"
     cache = work / "costs.tsv"
-    costs = {answer["key"]: answer["cost_seconds"] for answer in seed_answers}
+    costs = {answer["key"]: score(answer) for answer in seed_answers}
+    infeasible = {answer["key"] for answer in seed_answers if answer.get("infeasible")}
     cache.write_text("".join(f"{key} {value:.17g}\n" for key, value in costs.items()))
     bound_trace = work / "bound.jsonl"
     stock_plan, (_, stock_tree, _), events = engine.explain(sql, trace, count_trace=bound_trace)
@@ -149,20 +160,32 @@ def replay_query(engine, sql, work, budget, trials, rng, request_output, ranking
                                  if tuple(candidate["tree"]) == ranked)
                 representatives["ranked"] = (ranked_id, ranked)
             confirmation = {role: [] for role in representatives}
+            stock_error = None
             for _ in range(trials):
                 order = list(representatives)
                 rng.shuffle(order)
                 results = {}
                 for role in order:
                     plan_id, candidate = representatives[role]
+                    if role == "stock" and stock_error:
+                        continue
                     if plan_id not in results:
-                        results[plan_id] = engine.measure(sql, candidate)
+                        try:
+                            results[plan_id] = engine.measure(sql, candidate)
+                        except RuntimeError as error:
+                            if role != "stock" or "Out of Memory Error" not in str(error):
+                                raise
+                            stock_error = str(error)
+                            confirmation.pop("stock", None)
+                            continue
                     confirmation[role].extend(results[plan_id][1])
-                check_count(results[stock_id][0], ranking.get("expected"))
-                if any(result != results[stock_id][0] for result, _ in results.values()):
+                replay_result = results[replay_id][0]
+                check_count(replay_result, ranking.get("expected"))
+                if any(result != replay_result for result, _ in results.values()):
                     raise RuntimeError("Replay winner returned a different result")
             return {"status": "ok", "search_mode": mode, "tree": tree, "requests": len(costs),
                     "stock_plan": stock_id, "replay_plan": replay_id,
+                    "stock_error": stock_error, "infeasible_candidates": len(infeasible),
                     "in_ranking_set": any(candidate["plan_id"] == replay_id
                                           for candidate in ranking.get("candidates", [])),
                     "confirmation": confirmation, "replay_seconds": replay_seconds,
@@ -180,7 +203,7 @@ def replay_query(engine, sql, work, budget, trials, rng, request_output, ranking
         tree = read_tree(key.split(":")[0])
         start = perf_counter()
         try:
-            plan, samples, consumer, fragment, reused = measure_request(
+            plan, samples, consumer, fragment, reused, failure = measure_request(
                 engine, query, tree, stock_tree, trials, measurement_trace, old_measurements.get(key)
             )
         except (RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
@@ -189,13 +212,16 @@ def replay_query(engine, sql, work, budget, trials, rng, request_output, ranking
                     "replay_seconds": replay_seconds,
                     "oracle_collection_seconds": measurement_seconds + perf_counter() - start}
         measurement_seconds += perf_counter() - start
-        value = median(sample["seconds"] for sample in samples)
-        costs[key] = value
+        value = median(sample["seconds"] for sample in samples) if not failure else None
+        if failure:
+            infeasible.add(key)
+        costs[key] = score({"cost_seconds": value})
         with cache.open("a") as output:
-            output.write(f"{key} {value:.17g}\n")
+            output.write(f"{key} {costs[key]:.17g}\n")
         request_output.write(json.dumps({"query": query_id, "key": key, "samples": samples,
                                          "cost_seconds": value, "physical_plan": plan,
-                                         "consumer": consumer, "fragment_sql": fragment, "verified_reuse": reused}) + "\n")
+                                         "consumer": consumer, "fragment_sql": fragment, "verified_reuse": reused,
+                                         "infeasible": failure}) + "\n")
         request_output.flush()
 
 

@@ -136,3 +136,8 @@ python3 research/plan_oracle/summarize.py stats.csv --cardinality stats-cardinal
 When stock runs out of memory, the cardinality runner can still validate
 and time the exact-count plan. The result records the stock error and
 omits the speedup ratio.
+
+Cost replay records a candidate that runs out of memory as infeasible.
+DuckDB receives a score above every finite runtime for that candidate.
+The request log leaves its measured duration empty. Both treatments
+retain the configured memory limit.

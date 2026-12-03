@@ -42,6 +42,7 @@ def main():
                          "new_requests", "replay_in_ranking_set", "stock_over_replay",
                          "replay_over_ranked", "stock_over_expanded_winner",
                          "replay_seconds", "oracle_collection_seconds", "blocking_request",
+                         "infeasible_candidates", "replay_stock_error",
                          "cardinality_status", "cardinality_requests", "cardinality_plan_shape_changed",
                          "stock_over_exact_cardinality",
                          "cardinality_replay_seconds", "count_seconds", "cardinality_blocking_request",
