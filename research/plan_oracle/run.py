@@ -97,6 +97,26 @@ def sql_string(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def load_queries(path):
+    if path.is_file():
+        queries = {}
+        lines = (line for line in path.read_text().splitlines() if line.strip())
+        for index, line in enumerate(lines, 1):
+            count, sql = line.split("||", 1)
+            queries[f"{index:03d}"] = (sql.strip(), int(count))
+        return queries
+    files = sorted(source for source in path.iterdir() if QUERY_ID.fullmatch(source.name))
+    if len(files) != 113:
+        raise ValueError(f"Expected all 113 original JOB queries, found {len(files)}")
+    return {source.stem: (re.sub(r"\bat(?=[.,])", "at_", source.read_text()).strip(), None)
+            for source in files}
+
+
+def check_count(result, expected):
+    if expected is not None and (len(result) != 1 or list(result[0].values()) != [expected]):
+        raise RuntimeError(f"Expected the published count {expected}, got {result}")
+
+
 def resume_answers(path, field):
     if path is None:
         return {}, {}

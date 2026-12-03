@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Replay JOB planning with exact output cardinalities and native costs."""
+"""Replay benchmark planning with exact output cardinalities and native costs."""
 
 import argparse
 import json
 from pathlib import Path
 import random
-import re
 from statistics import median
 import subprocess
 import sys
 import tempfile
 from time import perf_counter
 
-from run import resume_answers, Engine, QUERY_ID, fingerprint
+from run import Engine, check_count, fingerprint, load_queries, resume_answers
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ceq import fast_sql, plain_sql, question_parts
@@ -65,13 +64,14 @@ def matching_scopes(scopes, relations, expression):
     return sorted(matches)
 
 
-def run_query(engine, sql, work, budget, trials, rng, log, seed_answers):
+def run_query(engine, sql, work, budget, trials, rng, log, seed_answers, expected):
     trace = work / "cardinality.jsonl"
     process, events = plan(engine, sql, trace)
     stock_plan = json.loads(engine.check(process).stdout)
     stock_graph = graph(events)
     stock_requests = {key(event) for event in events if event["ev"] == "question"}
-    engine.measure(sql, None, count_trace=trace)
+    stock_result, _ = engine.measure(sql, None, count_trace=trace)
+    check_count(stock_result, expected)
     runtime_events = [json.loads(line) for line in trace.read_text().splitlines()]
     runtime_graph = graph(runtime_events)
     possible_scopes = list(stock_graph.items()) + list(runtime_graph.items())
@@ -196,14 +196,14 @@ def main():
     args = parser.parse_args()
     if (args.budget is not None and args.budget < 1) or args.trials < 1:
         parser.error("Budget and trials must be positive")
-    queries = sorted(path for path in args.queries.iterdir() if QUERY_ID.fullmatch(path.name))
-    if len(queries) != 113:
-        parser.error(f"Expected all 113 original JOB queries, found {len(queries)}")
+    try:
+        queries = load_queries(args.queries)
+    except ValueError as error:
+        parser.error(str(error))
     engine = Engine(args.binary, args.database, args.memory, args.timeout)
     previous, seeds = resume_answers(args.resume, "exact")
     with args.output.open("x") as output, args.output.with_suffix(".requests.jsonl").open("x") as log:
-        for path in queries:
-            query_id = path.stem
+        for query_id, (sql, expected) in queries.items():
             if args.query and query_id not in args.query:
                 continue
             seed_answers = seeds.get(query_id, [])
@@ -215,7 +215,6 @@ def main():
                 output.flush()
                 print(query_id, "reused", flush=True)
                 continue
-            sql = re.sub(r"\bat(?=[.,])", "at_", path.read_text()).strip()
             rng = random.Random(f"cardinality/{args.seed}/{query_id}")
 
             def log_request(event):
@@ -224,7 +223,7 @@ def main():
 
             try:
                 with tempfile.TemporaryDirectory() as work:
-                    result = run_query(engine, sql, Path(work), args.budget, args.trials, rng, log_request, seed_answers)
+                    result = run_query(engine, sql, Path(work), args.budget, args.trials, rng, log_request, seed_answers, expected)
             except (RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
                 result = {"status": "error", "error": str(error)}
             record = {"query": query_id, "budget": args.budget, "trials": args.trials,

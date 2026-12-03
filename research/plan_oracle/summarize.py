@@ -26,7 +26,7 @@ def ratio(row, numerator, denominator):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("ranking", type=Path)
+    parser.add_argument("ranking", type=Path, nargs="?")
     parser.add_argument("output", type=Path)
     parser.add_argument("--replay", type=Path)
     parser.add_argument("--cardinality", type=Path)
@@ -45,12 +45,13 @@ def main():
                          "cardinality_status", "cardinality_requests", "cardinality_plan_shape_changed",
                          "stock_over_exact_cardinality",
                          "cardinality_replay_seconds", "count_seconds", "cardinality_blocking_request"])
-        for query, row in ranking.items():
+        for query in dict.fromkeys([*ranking, *replay, *cardinality]):
+            row = ranking.get(query, {})
             cost = replay.get(query, {})
             cards = cardinality.get(query, {})
             expanded = max((value for role in ("stock", "ranked", "replay")
                             if (value := ratio(cost, "stock", role)) != ""), default="")
-            writer.writerow([query, row["status"], row.get("search_mode"), row.get("candidate_count"),
+            writer.writerow([query, row.get("status"), row.get("search_mode"), row.get("candidate_count"),
                              row.get("physical_count"), row.get("native_score_ties"),
                              row.get("stock_over_ranked"), row.get("native_over_ranked"),
                              cost.get("status"), cost.get("search_mode"), cost.get("requests"),

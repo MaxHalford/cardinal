@@ -114,3 +114,18 @@ in-scope request.
 
 Use the `--cardinality cardinality.jsonl` argument to include these results
 in the per-query comparison table.
+
+## STATS-CEB
+
+Use benchmark revision `670cb8d4bf4cbfa32f94fdf17f33973d3fd67d1b`.
+Load its `datasets/stats_simplified` CSVs with the schema and table order
+in `research/scripts/load_stats.sh`. Pass
+`workloads/stats_CEB/stats_CEB.sql` as the query input to both runners.
+They check query results against the counts in that file. The cost runner
+can omit the optional ranking file.
+
+```sh
+python3 research/plan_oracle/cardinality.py "$cardinality_cli" stats.duckdb "$stats_queries" stats-cardinality.jsonl
+python3 research/plan_oracle/replay.py "$duckdb_cli" stats.duckdb "$stats_queries" stats-replay.jsonl --trials 2
+python3 research/plan_oracle/summarize.py stats.csv --cardinality stats-cardinality.jsonl --replay stats-replay.jsonl
+```

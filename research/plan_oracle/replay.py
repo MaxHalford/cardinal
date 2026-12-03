@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay DuckDB's join enumeration with measured costs for JOB candidates."""
+"""Replay DuckDB's join enumeration with measured costs for benchmark candidates."""
 
 import argparse
 import hashlib
@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 from time import perf_counter
 
-from run import resume_answers, Engine, fingerprint, leaves, read_tree
+from run import Engine, check_count, fingerprint, leaves, load_queries, read_tree, resume_answers
 
 
 SQL_TOKEN = re.compile(r"'(?:''|[^'])*'|[a-z_][a-z_0-9]*\.[a-z_][a-z_0-9]*|"
@@ -45,16 +45,16 @@ def columns(expression):
     return {match[0] for match in SQL_TOKEN.finditer(expression) if COLUMN.fullmatch(match[0])}
 
 
-class JobQuery:
+class InnerJoinQuery:
     def __init__(self, sql, bindings, stock_tree):
         select, rest = re.split(r"\bFROM\b", sql, maxsplit=1, flags=re.IGNORECASE)
         source, where = re.split(r"\bWHERE\b", rest, maxsplit=1, flags=re.IGNORECASE)
         relations = [BINDING.fullmatch(part.strip()) for part in source.split(",")]
         if not all(relations):
-            raise ValueError("Unsupported JOB FROM clause")
+            raise ValueError("Unsupported FROM clause")
         count = len(relations)
         if set(bindings) != set(range(count)) or set(bindings.values()) != leaves(stock_tree):
-            raise ValueError(f"Cannot map relation occurrences to the JOB FROM clause: {bindings}")
+            raise ValueError(f"Cannot map relation occurrences to the FROM clause: {bindings}")
         self.relations = {bindings[index]: match.groups() for index, match in enumerate(relations)}
         self.predicates = [(term, columns(term)) for term in conjuncts(where.removesuffix(";"))]
         self.output = columns(select)
@@ -110,7 +110,7 @@ def replay_query(engine, sql, work, budget, trials, rng, request_output, ranking
     cache.write_text("".join(f"{key} {value:.17g}\n" for key, value in costs.items()))
     stock_plan, (_, stock_tree, _), events = engine.explain(sql, trace)
     bindings = {int(fields[0]): int(fields[1]) for event, *fields in events if event == "binding"}
-    query = JobQuery(sql, bindings, stock_tree)
+    query = InnerJoinQuery(sql, bindings, stock_tree)
     replay_seconds = measurement_seconds = 0
     stock_keys = {fields[0] for event, *fields in events if event == "request"}
     exposed = set(costs) - stock_keys
@@ -150,6 +150,7 @@ def replay_query(engine, sql, work, budget, trials, rng, request_output, ranking
                     if plan_id not in results:
                         results[plan_id] = engine.measure(sql, candidate)
                     confirmation[role].extend(results[plan_id][1])
+                check_count(results[stock_id][0], ranking.get("expected"))
                 if any(result != results[stock_id][0] for result, _ in results.values()):
                     raise RuntimeError("Replay winner returned a different result")
             return {"status": "ok", "search_mode": mode, "tree": tree, "requests": len(costs),
@@ -193,21 +194,29 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("database", type=Path)
     parser.add_argument("queries", type=Path)
-    parser.add_argument("ranking", type=Path)
+    parser.add_argument("ranking", type=Path, nargs="?", help="Optional ranking results for diagnostic comparison")
     parser.add_argument("output", type=Path)
     parser.add_argument("--budget", type=int)
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--timeout", type=float)
+    parser.add_argument("--memory", default="8GB")
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", type=Path, help="Reuse answers and completed queries from the previous result file")
     parser.add_argument("--query", action="append")
     args = parser.parse_args()
     if (args.budget is not None and args.budget < 1) or args.trials < 1:
         parser.error("Budget and trials must be positive")
-    ranking = [json.loads(line) for line in args.ranking.read_text().splitlines()]
+    try:
+        queries = load_queries(args.queries)
+    except ValueError as error:
+        parser.error(str(error))
+    ranking = {}
+    if args.ranking is not None:
+        ranking = {row["query"]: row for line in args.ranking.read_text().splitlines()
+                   if (row := json.loads(line))}
     previous, seeds = resume_answers(args.resume, "cost_seconds")
     with args.output.open("x") as output, args.output.with_suffix(".requests.jsonl").open("x") as requests:
-        for record in ranking:
-            query_id = record["query"]
+        for query_id, (sql, expected) in queries.items():
             if args.query and query_id not in args.query:
                 continue
             seed_answers = seeds.get(query_id, [])
@@ -219,7 +228,8 @@ def main():
                 output.flush()
                 print(query_id, "reused", flush=True)
                 continue
-            sql = re.sub(r"\bat(?=[.,])", "at_", (args.queries / (query_id + ".sql")).read_text()).strip()
+            record = {"query": query_id, "memory": args.memory, "seed": args.seed,
+                      **ranking.get(query_id, {}), "expected": expected}
             engine = Engine(args.binary, args.database, record["memory"], args.timeout)
             rng = random.Random(f"replay/{record['seed']}/{query_id}")
             try:
