@@ -8,8 +8,9 @@ manifest that `research/scripts/fetch_imdb.sh` produces.
 
 ## Build and run
 
-Apply [the patch](../patches/duckdb-v2.0.1-job-oracle.patch) to the pinned
-DuckDB source. Build the release CLI with Parquet support. Set `duckdb_cli`
+Apply the [cost patch](../patches/duckdb-v2.0.1-job-oracle.patch) and the
+[cardinality patch](../patches/duckdb-v2.0.1-job-cardinality.patch) to the
+pinned DuckDB source. Build the release CLI with Parquet support. Set `duckdb_cli`
 to its absolute path. Set `job_queries` to the pinned JOB checkout. Run this
 from a scratch directory with room for the Parquet files and database.
 
@@ -59,8 +60,8 @@ missing request and records the request before aborting. The next pass reads
 the measured cost in seconds. A completed run requires zero misses.
 
 A complete tree runs the original query. A partial tree runs an explicit
-inner join over the same relation occurrences. It applies the original
-predicates whose inputs are available. The consumer counts non-null values
+inner join over the same relation occurrences. It applies the predicates
+from DuckDB's bound graph, including inferred joins whose inputs are present. The consumer counts non-null values
 for columns needed above the fragment. The fragment contract can differ from
 execution inside a complete plan. Result latency depends on that contract.
 The request log records the physical plan fingerprint and timing samples.
@@ -87,7 +88,9 @@ default. Optional limits support short pilots.
 Use `--resume previous.jsonl` with a new output path to reuse completed
 queries and their answers. Keep the prior result file and its companion
 `.requests.jsonl` file for the original traces. Use the same binary,
-database snapshot, settings, and trial count when resuming.
+database snapshot, settings, and trial count when resuming. Use
+`--verify-measurements` to validate earlier cost measurements against
+the reconstructed physical plans.
 
 ## Exact cardinality replay
 
@@ -129,3 +132,7 @@ python3 research/plan_oracle/cardinality.py "$cardinality_cli" stats.duckdb "$st
 python3 research/plan_oracle/replay.py "$duckdb_cli" stats.duckdb "$stats_queries" stats-replay.jsonl --trials 2
 python3 research/plan_oracle/summarize.py stats.csv --cardinality stats-cardinality.jsonl --replay stats-replay.jsonl
 ```
+
+When stock runs out of memory, the cardinality runner can still validate
+and time the exact-count plan. The result records the stock error and
+omits the speedup ratio.

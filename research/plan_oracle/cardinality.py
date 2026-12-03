@@ -64,16 +64,30 @@ def matching_scopes(scopes, relations, expression):
     return sorted(matches)
 
 
+def stock_runtime(engine, sql, trace, expected):
+    try:
+        result, _ = engine.measure(sql, None, count_trace=trace)
+        check_count(result, expected)
+        error = None
+    except RuntimeError as failure:
+        if "Out of Memory Error" not in str(failure):
+            raise
+        # The prepared plan can still be rebound without executing it.
+        explanation = "EXPLAIN (FORMAT JSON) EXECUTE job_query;\n"
+        prepare = f"PREPARE job_query AS {sql}\n"
+        engine.check(engine.run(prepare + explanation + explanation, count_trace=trace))
+        error = str(failure)
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    return graph(events), error
+
+
 def run_query(engine, sql, work, budget, trials, rng, log, seed_answers, expected):
     trace = work / "cardinality.jsonl"
     process, events = plan(engine, sql, trace)
     stock_plan = json.loads(engine.check(process).stdout)
     stock_graph = graph(events)
     stock_requests = {key(event) for event in events if event["ev"] == "question"}
-    stock_result, _ = engine.measure(sql, None, count_trace=trace)
-    check_count(stock_result, expected)
-    runtime_events = [json.loads(line) for line in trace.read_text().splitlines()]
-    runtime_graph = graph(runtime_events)
+    runtime_graph, stock_error = stock_runtime(engine, sql, trace, expected)
     possible_scopes = list(stock_graph.items()) + list(runtime_graph.items())
     if not stock_requests:
         raise RuntimeError("The stock query made no traced cardinality requests")
@@ -108,14 +122,26 @@ def run_query(engine, sql, work, budget, trials, rng, log, seed_answers, expecte
             requests = [event for event in events if event["ev"] == "question"]
             if not requests or any(not event.get("injected") for event in requests):
                 raise RuntimeError("The final pass consumed an estimate without an exact answer")
-            engine.measure(sql, None, counts=answers, count_trace=trace)
+            checked_result, _ = engine.measure(sql, None, counts=answers, count_trace=trace)
+            check_count(checked_result, expected)
             measured_events = [json.loads(line) for line in trace.read_text().splitlines()]
             measured_requests = [event for event in measured_events if event["ev"] == "question"]
             if not measured_requests or any(not event.get("injected") for event in measured_requests):
                 raise RuntimeError("An execution replan consumed a native estimate")
             if graph(measured_events) != runtime_graph:
                 raise RuntimeError("The bound join graph changed during execution")
-            return compare(engine, sql, answers, trials, rng, stock_plan, final) | {
+            if stock_error:
+                samples = []
+                for _ in range(trials):
+                    result, timing = engine.measure(sql, None, counts=answers)
+                    check_count(result, expected)
+                    samples.extend(timing)
+                comparison = {"stock_error": stock_error, "stock_plan": fingerprint(stock_plan),
+                              "exact_plan": fingerprint(final), "confirmation": {"exact": samples},
+                              "plan_shape_changed": plan_shape(stock_plan) != plan_shape(final)}
+            else:
+                comparison = compare(engine, sql, answers, trials, rng, stock_plan, final)
+            return comparison | {
                 "status": "ok", "requests": attempt, "new_requests": exposed,
                 "replay_seconds": replay_seconds, "count_seconds": count_seconds,
             }

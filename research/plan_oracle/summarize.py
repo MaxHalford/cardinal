@@ -44,7 +44,8 @@ def main():
                          "replay_seconds", "oracle_collection_seconds", "blocking_request",
                          "cardinality_status", "cardinality_requests", "cardinality_plan_shape_changed",
                          "stock_over_exact_cardinality",
-                         "cardinality_replay_seconds", "count_seconds", "cardinality_blocking_request"])
+                         "cardinality_replay_seconds", "count_seconds", "cardinality_blocking_request",
+                         "cardinality_stock_error"])
         for query in dict.fromkeys([*ranking, *replay, *cardinality]):
             row = ranking.get(query, {})
             cost = replay.get(query, {})
@@ -62,7 +63,7 @@ def main():
                              cards.get("status"), cards.get("requests"), cards.get("plan_shape_changed"),
                              cards.get("stock_over_exact"),
                              cards.get("replay_seconds"), cards.get("count_seconds"),
-                             cards.get("blocking_request")])
+                             cards.get("blocking_request"), cards.get("stock_error")])
 
 
 if __name__ == "__main__":

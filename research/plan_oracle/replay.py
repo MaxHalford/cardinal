@@ -9,108 +9,116 @@ import random
 import re
 from statistics import median
 import subprocess
+import sys
 import tempfile
 from time import perf_counter
 
 from run import Engine, check_count, fingerprint, leaves, load_queries, read_tree, resume_answers
 
 
-SQL_TOKEN = re.compile(r"'(?:''|[^'])*'|[a-z_][a-z_0-9]*\.[a-z_][a-z_0-9]*|"
-                       r"[a-z_][a-z_0-9]*|[()]", re.IGNORECASE)
-COLUMN = re.compile(r"[a-z_][a-z_0-9]*\.[a-z_][a-z_0-9]*", re.IGNORECASE)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ceq import COLUMN, question_parts, table, where
+
+
+OUTPUT_COLUMN = re.compile(r"([a-z_][a-z_0-9]*)\.([a-z_][a-z_0-9]*)", re.IGNORECASE)
 BINDING = re.compile(r"([a-z_][a-z_0-9]*)\s+AS\s+([a-z_][a-z_0-9]*)", re.IGNORECASE)
 
 
-def conjuncts(expression):
-    start = depth = 0
-    between = False
-    for match in SQL_TOKEN.finditer(expression):
-        token = match[0].lower()
-        if token == "(":
-            depth += 1
-        elif token == ")":
-            depth -= 1
-        elif depth == 0 and token == "between":
-            between = True
-        elif depth == 0 and token == "and":
-            if between:
-                between = False
-                continue
-            yield expression[start:match.start()].strip()
-            start = match.end()
-    yield expression[start:].strip()
-
-
-def columns(expression):
-    return {match[0] for match in SQL_TOKEN.finditer(expression) if COLUMN.fullmatch(match[0])}
+def bound_columns(expression):
+    return {(int(relation), column) for relation, column in COLUMN.findall(expression)}
 
 
 class InnerJoinQuery:
-    def __init__(self, sql, bindings, stock_tree):
+    def __init__(self, sql, bindings, stock_tree, invocation):
         select, rest = re.split(r"\bFROM\b", sql, maxsplit=1, flags=re.IGNORECASE)
-        source, where = re.split(r"\bWHERE\b", rest, maxsplit=1, flags=re.IGNORECASE)
+        source, _ = re.split(r"\bWHERE\b", rest, maxsplit=1, flags=re.IGNORECASE)
         relations = [BINDING.fullmatch(part.strip()) for part in source.split(",")]
         if not all(relations):
             raise ValueError("Unsupported FROM clause")
-        count = len(relations)
-        if set(bindings) != set(range(count)) or set(bindings.values()) != leaves(stock_tree):
+        if set(bindings) != set(range(len(relations))) or set(bindings.values()) != leaves(stock_tree):
             raise ValueError(f"Cannot map relation occurrences to the FROM clause: {bindings}")
-        self.relations = {bindings[index]: match.groups() for index, match in enumerate(relations)}
-        self.predicates = [(term, columns(term)) for term in conjuncts(where.removesuffix(";"))]
-        self.output = columns(select)
+        self.tables = {rel["id"]: rel for rel in invocation["relations"]}
+        self.invocation = invocation
+        if set(self.tables) != leaves(stock_tree):
+            raise ValueError("The bound graph and cost trace have different relation occurrences")
+        aliases = {match[2].lower(): bindings[index] for index, match in enumerate(relations)}
+        self.output = {(aliases[alias.lower()], column)
+                       for alias, column in OUTPUT_COLUMN.findall(select)}
+        _, joins = self.parts(leaves(stock_tree))
+        self.joins = [(term, bound_columns(term)) for term in joins]
         self.sql = sql
 
+    def parts(self, relations):
+        parts, status = question_parts(self.invocation, self.tables, sorted(relations))
+        if status != "ok":
+            raise ValueError(f"Cannot render the bound subtree ({status})")
+        return parts
+
     def fragment(self, tree):
-        aliases = {self.relations[index][1] for index in leaves(tree)}
+        scope = leaves(tree)
+        local, joins = self.parts(scope)
+        terms = [(sql, {index for index, _ in bound_columns(sql)}) for sql in joins]
+        if any(len(ids) < 2 for _, ids in terms):
+            raise ValueError("A bound join predicate has no renderable column bindings")
         stack = []
-        applied = set()
         for token in tree:
             if token != "+":
-                table, alias = self.relations[int(token)]
-                stack.append((f"{table} AS {alias}", {alias}))
+                index = int(token)
+                stack.append((table(self.tables[index]), {index}))
                 continue
-            right, right_aliases = stack.pop()
-            left, left_aliases = stack.pop()
-            scope = left_aliases | right_aliases
-            conditions = []
-            for index, (term, refs) in enumerate(self.predicates):
-                if index in applied or not all(ref.split(".")[0] in scope for ref in refs):
-                    continue
-                conditions.append(f"({term})")
-                applied.add(index)
-            stack.append((f"({left} INNER JOIN {right} ON {' AND '.join(conditions) or 'TRUE'})", scope))
+            right, right_ids = stack.pop()
+            left, left_ids = stack.pop()
+            available = left_ids | right_ids
+            predicates = [f"({sql})" for sql, ids in terms
+                          if ids <= available and ids & left_ids and ids & right_ids]
+            stack.append((f"({left} INNER JOIN {right} ON {' AND '.join(predicates) or 'TRUE'})",
+                          available))
 
-        required = self.output | set().union(*(refs for index, (_, refs) in enumerate(self.predicates)
-                                              if index not in applied))
-        projected = [f"COUNT({ref}) AS c{index}" for index, ref in enumerate(sorted(required))
-                     if ref.split(".")[0] in aliases]
-        return f"SELECT {', '.join(projected) or 'COUNT(*)'} FROM {stack[0][0]};"
+        required = set(self.output)
+        for _, refs in self.joins:
+            if any(index not in scope for index, _ in refs):
+                required.update(refs)
+        projected = [f"COUNT(r{index}.{name}) AS c{column}"
+                     for column, (index, name) in enumerate(sorted(required))
+                     if index in scope]
+        local_filters = [predicate for terms in local.values() for predicate in terms]
+        return f"SELECT {', '.join(projected) or 'COUNT(*)'} FROM {stack[0][0]}{where(local_filters)};"
 
 
-def measure_request(engine, query, tree, stock_tree, trials, trace):
+def measure_request(engine, query, tree, stock_tree, trials, trace, previous):
     if leaves(tree) == leaves(stock_tree):
         plan, _, _ = engine.explain(query.sql, trace, tree=tree)
-        _, samples = engine.measure(query.sql, tree, trials)
-        return fingerprint(plan), samples, "original query"
+        sql, forced, settings, consumer = query.sql, tree, "", "original query"
+    else:
+        sql, forced = query.fragment(tree), None
+        settings = "SET disabled_optimizers='join_order';"
+        process = engine.check(engine.run(settings + "\nEXPLAIN (FORMAT JSON) " + sql))
+        plan = json.loads(process.stdout)
+        consumer = "projected columns consumed by COUNT"
 
-    sql = query.fragment(tree)
-    settings = "SET disabled_optimizers='join_order';"
-    explained = engine.check(engine.run(settings + "\nEXPLAIN (FORMAT JSON) " + sql))
-    plan = json.loads(explained.stdout)
-    _, samples = engine.measure(sql, None, trials, settings=settings)
-    return fingerprint(plan), samples, "projected columns consumed by COUNT"
+    plan_id = fingerprint(plan)
+    if previous and previous["physical_plan"] == plan_id and previous["consumer"] == consumer:
+        return plan_id, previous["samples"], consumer, sql, True
+    _, samples = engine.measure(sql, forced, trials, settings=settings)
+    return plan_id, samples, consumer, sql, False
 
 
-def replay_query(engine, sql, work, budget, trials, rng, request_output, ranking, seed_answers):
+def replay_query(engine, sql, work, budget, trials, rng, request_output, ranking, seed_answers, old_measurements):
     query_id = ranking["query"]
     trace = work / "trace.tsv"
     measurement_trace = work / "measurement.tsv"
     cache = work / "costs.tsv"
     costs = {answer["key"]: answer["cost_seconds"] for answer in seed_answers}
     cache.write_text("".join(f"{key} {value:.17g}\n" for key, value in costs.items()))
-    stock_plan, (_, stock_tree, _), events = engine.explain(sql, trace)
+    bound_trace = work / "bound.jsonl"
+    stock_plan, (_, stock_tree, _), events = engine.explain(sql, trace, count_trace=bound_trace)
+    invocations = [record for line in bound_trace.read_text().splitlines()
+                   if (record := json.loads(line))["ev"] == "invocation"
+                   and record["reorderable"]]
+    if len(invocations) != 1:
+        raise RuntimeError(f"Expected one bound join graph, got {len(invocations)}")
     bindings = {int(fields[0]): int(fields[1]) for event, *fields in events if event == "binding"}
-    query = InnerJoinQuery(sql, bindings, stock_tree)
+    query = InnerJoinQuery(sql, bindings, stock_tree, invocations[0])
     replay_seconds = measurement_seconds = 0
     stock_keys = {fields[0] for event, *fields in events if event == "request"}
     exposed = set(costs) - stock_keys
@@ -172,7 +180,9 @@ def replay_query(engine, sql, work, budget, trials, rng, request_output, ranking
         tree = read_tree(key.split(":")[0])
         start = perf_counter()
         try:
-            plan, samples, consumer = measure_request(engine, query, tree, stock_tree, trials, measurement_trace)
+            plan, samples, consumer, fragment, reused = measure_request(
+                engine, query, tree, stock_tree, trials, measurement_trace, old_measurements.get(key)
+            )
         except (RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
             return {"status": "incomplete", "requests": len(costs), "blocking_request": key,
                     "error": str(error), "new_requests": sorted(exposed),
@@ -185,7 +195,7 @@ def replay_query(engine, sql, work, budget, trials, rng, request_output, ranking
             output.write(f"{key} {value:.17g}\n")
         request_output.write(json.dumps({"query": query_id, "key": key, "samples": samples,
                                          "cost_seconds": value, "physical_plan": plan,
-                                         "consumer": consumer}) + "\n")
+                                         "consumer": consumer, "fragment_sql": fragment, "verified_reuse": reused}) + "\n")
         request_output.flush()
 
 
@@ -201,6 +211,8 @@ def main():
     parser.add_argument("--timeout", type=float)
     parser.add_argument("--memory", default="8GB")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--verify-measurements", type=Path, action="append", default=[],
+                        help="Reuse earlier measurements only if the reconstructed physical plan matches")
     parser.add_argument("--resume", type=Path, help="Reuse answers and completed queries from the previous result file")
     parser.add_argument("--query", action="append")
     args = parser.parse_args()
@@ -215,6 +227,13 @@ def main():
         ranking = {row["query"]: row for line in args.ranking.read_text().splitlines()
                    if (row := json.loads(line))}
     previous, seeds = resume_answers(args.resume, "cost_seconds")
+    if any("fragment_sql" not in record for records in seeds.values() for record in records):
+        parser.error("Use --verify-measurements for files from the original SQL fragment runner")
+    measured = {}
+    for path in args.verify_measurements:
+        _, answers = resume_answers(path, "cost_seconds")
+        for query_id, records in answers.items():
+            measured.setdefault(query_id, {}).update((record["key"], record) for record in records)
     with args.output.open("x") as output, args.output.with_suffix(".requests.jsonl").open("x") as requests:
         for query_id, (sql, expected) in queries.items():
             if args.query and query_id not in args.query:
@@ -234,7 +253,7 @@ def main():
             rng = random.Random(f"replay/{record['seed']}/{query_id}")
             try:
                 with tempfile.TemporaryDirectory() as work:
-                    result = replay_query(engine, sql, Path(work), args.budget, args.trials, rng, requests, record, seed_answers)
+                    result = replay_query(engine, sql, Path(work), args.budget, args.trials, rng, requests, record, seed_answers, measured.get(query_id, {}))
             except (RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
                 result = {"status": "error", "error": str(error)}
             output.write(json.dumps({"query": query_id, "budget": args.budget, "trials": args.trials,

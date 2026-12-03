@@ -165,8 +165,8 @@ class Engine:
             raise RuntimeError(process.stderr.strip())
         return process
 
-    def explain(self, sql, trace, *, tree=None, costs=None):
-        process = self.check(self.run("EXPLAIN (FORMAT JSON) " + sql, tree=tree, trace=trace, costs=costs))
+    def explain(self, sql, trace, *, tree=None, costs=None, count_trace=None):
+        process = self.check(self.run("EXPLAIN (FORMAT JSON) " + sql, tree=tree, trace=trace, costs=costs, count_trace=count_trace))
         plan = json.loads(process.stdout)
         events = [line.split("\t") for line in trace.read_text().splitlines()]
         selected = [(mode, read_tree(tree), float(score))
