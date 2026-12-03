@@ -23,8 +23,7 @@ done | "$duckdb_cli" -no-agent -bail imdb.duckdb
 python3 /path/to/cardinal/research/plan_oracle/run.py \
     "$duckdb_cli" imdb.duckdb "$job_queries" ranking.jsonl --timeout 15
 python3 /path/to/cardinal/research/plan_oracle/replay.py \
-    "$duckdb_cli" imdb.duckdb "$job_queries" ranking.jsonl replay.jsonl \
-    --budget 64 --trials 2 --timeout 12
+    "$duckdb_cli" imdb.duckdb "$job_queries" ranking.jsonl replay.jsonl
 ```
 
 The runner renames the reserved alias `at` to `at_`. It leaves the query
@@ -81,10 +80,14 @@ Use `contexts.py ranking.jsonl contexts.jsonl` to identify possible
 subtree ranking reversals across parent trees. This screen uses the
 candidate timings. Retime each flagged pair before drawing conclusions.
 
-The first full run uses 16 candidate trees and three trials per query.
-The ranking process timeout is 15 seconds. Replay uses up to 64 cost
-requests per query and two trials per request, with a 12-second process
-timeout. The timeout covers preparation, warm-up and all timed executions.
+The ranking diagnostic uses up to 16 candidate trees and three trials per
+query. Both injection runners have no request budget or process timeout by
+default. Optional limits support short pilots.
+
+Use `--resume previous.jsonl` with a new output path to reuse completed
+queries and their answers. Keep the prior result file and its companion
+`.requests.jsonl` file for the original traces. Use the same binary,
+database snapshot, settings, and trial count when resuming.
 
 ## Exact cardinality replay
 
@@ -94,8 +97,7 @@ Build a separate CLI to preserve the measured-cost executable.
 
 ```sh
 python3 /path/to/cardinal/research/plan_oracle/cardinality.py \
-    "$cardinality_cli" imdb.duckdb "$job_queries" cardinality.jsonl \
-    --budget 128 --trials 3 --timeout 12
+    "$cardinality_cli" imdb.duckdb "$job_queries" cardinality.jsonl
 ```
 
 This experiment replaces the output of the join-order cardinality estimator

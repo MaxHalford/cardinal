@@ -97,6 +97,23 @@ def sql_string(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def resume_answers(path, field):
+    if path is None:
+        return {}, {}
+    previous = {}
+    with path.open() as records:
+        for line in records:
+            record = json.loads(line)
+            previous[record["query"]] = record
+    answers = defaultdict(list)
+    with path.with_suffix(".requests.jsonl").open() as records:
+        for line in records:
+            record = json.loads(line)
+            if field in record:
+                answers[record["query"]].append(record)
+    return previous, answers
+
+
 class Engine:
     def __init__(self, binary, database, memory, timeout):
         self.command = [str(binary.resolve()), "-no-agent", "-bail", "-batch",

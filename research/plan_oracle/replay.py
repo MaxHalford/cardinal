@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 from time import perf_counter
 
-from run import Engine, fingerprint, leaves, read_tree
+from run import resume_answers, Engine, fingerprint, leaves, read_tree
 
 
 SQL_TOKEN = re.compile(r"'(?:''|[^'])*'|[a-z_][a-z_0-9]*\.[a-z_][a-z_0-9]*|"
@@ -101,26 +101,26 @@ def measure_request(engine, query, tree, stock_tree, trials, trace):
     return fingerprint(plan), samples, "projected columns consumed by COUNT"
 
 
-def replay_query(engine, sql, work, budget, trials, rng, request_output, ranking):
+def replay_query(engine, sql, work, budget, trials, rng, request_output, ranking, seed_answers):
     query_id = ranking["query"]
     trace = work / "trace.tsv"
     measurement_trace = work / "measurement.tsv"
     cache = work / "costs.tsv"
-    cache.write_text("")
+    costs = {answer["key"]: answer["cost_seconds"] for answer in seed_answers}
+    cache.write_text("".join(f"{key} {value:.17g}\n" for key, value in costs.items()))
     stock_plan, (_, stock_tree, _), events = engine.explain(sql, trace)
     bindings = {int(fields[0]): int(fields[1]) for event, *fields in events if event == "binding"}
     query = JobQuery(sql, bindings, stock_tree)
-    costs = {}
     replay_seconds = measurement_seconds = 0
     stock_keys = {fields[0] for event, *fields in events if event == "request"}
-    exposed = set()
-    for _ in range(budget + 1):
+    exposed = set(costs) - stock_keys
+    while True:
         start = perf_counter()
         process = engine.run("EXPLAIN (FORMAT JSON) " + sql, trace=trace, costs=cache)
         replay_seconds += perf_counter() - start
         attempt = [line.split("\t") for line in trace.read_text().splitlines()]
         misses = [key for event, *fields in attempt if event == "miss" for key in fields]
-        request_output.write(json.dumps({"query": query_id, "pass": len(costs), "events": attempt}) + "\n")
+        request_output.write(json.dumps({"query": query_id, "pass": len(costs), "events": attempt if not misses else [event for event in attempt if event[0] == "miss"]}) + "\n")
         request_output.flush()
         if not misses:
             engine.check(process)
@@ -187,8 +187,6 @@ def replay_query(engine, sql, work, budget, trials, rng, request_output, ranking
                                          "consumer": consumer}) + "\n")
         request_output.flush()
 
-    raise AssertionError("Replay pass limit was not enforced")
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -197,25 +195,36 @@ def main():
     parser.add_argument("queries", type=Path)
     parser.add_argument("ranking", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--budget", type=int, default=128)
+    parser.add_argument("--budget", type=int)
     parser.add_argument("--trials", type=int, default=3)
-    parser.add_argument("--timeout", type=float, default=90)
+    parser.add_argument("--timeout", type=float)
+    parser.add_argument("--resume", type=Path, help="Reuse answers and completed queries from the previous result file")
     parser.add_argument("--query", action="append")
     args = parser.parse_args()
-    if args.budget < 1 or args.trials < 1:
+    if (args.budget is not None and args.budget < 1) or args.trials < 1:
         parser.error("Budget and trials must be positive")
     ranking = [json.loads(line) for line in args.ranking.read_text().splitlines()]
+    previous, seeds = resume_answers(args.resume, "cost_seconds")
     with args.output.open("x") as output, args.output.with_suffix(".requests.jsonl").open("x") as requests:
         for record in ranking:
             query_id = record["query"]
             if args.query and query_id not in args.query:
+                continue
+            seed_answers = seeds.get(query_id, [])
+            for answer in seed_answers:
+                requests.write(json.dumps(answer) + "\n")
+            requests.flush()
+            if previous.get(query_id, {}).get("status") == "ok":
+                output.write(json.dumps(previous[query_id]) + "\n")
+                output.flush()
+                print(query_id, "reused", flush=True)
                 continue
             sql = re.sub(r"\bat(?=[.,])", "at_", (args.queries / (query_id + ".sql")).read_text()).strip()
             engine = Engine(args.binary, args.database, record["memory"], args.timeout)
             rng = random.Random(f"replay/{record['seed']}/{query_id}")
             try:
                 with tempfile.TemporaryDirectory() as work:
-                    result = replay_query(engine, sql, Path(work), args.budget, args.trials, rng, requests, record)
+                    result = replay_query(engine, sql, Path(work), args.budget, args.trials, rng, requests, record, seed_answers)
             except (RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
                 result = {"status": "error", "error": str(error)}
             output.write(json.dumps({"query": query_id, "budget": args.budget, "trials": args.trials,

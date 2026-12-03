@@ -12,7 +12,7 @@ import sys
 import tempfile
 from time import perf_counter
 
-from run import Engine, QUERY_ID, fingerprint
+from run import resume_answers, Engine, QUERY_ID, fingerprint
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ceq import fast_sql, plain_sql, question_parts
@@ -65,7 +65,7 @@ def matching_scopes(scopes, relations, expression):
     return sorted(matches)
 
 
-def run_query(engine, sql, work, budget, trials, rng, log):
+def run_query(engine, sql, work, budget, trials, rng, log, seed_answers):
     trace = work / "cardinality.jsonl"
     process, events = plan(engine, sql, trace)
     stock_plan = json.loads(engine.check(process).stdout)
@@ -79,10 +79,19 @@ def run_query(engine, sql, work, budget, trials, rng, log):
         raise RuntimeError("The stock query made no traced cardinality requests")
 
     answers = work / "cardinality.tsv"
-    answers.write_text("")
+    entries = {}
+    for answer in seed_answers:
+        _, relations = answer["request"]
+        for index in answer["scopes"]:
+            entries[index, tuple(relations)] = answer["exact"]
+    answers.write_text("".join(
+        f"{index} [{','.join(map(str, relations))}] {value}\n"
+        for (index, relations), value in entries.items()
+    ))
     replay_seconds = count_seconds = 0
-    exposed = []
-    for attempt in range(budget + 1):
+    exposed = sorted(set(entries) - stock_requests)
+    attempt = len(seed_answers)
+    while True:
         start = perf_counter()
         process, events = plan(engine, sql, trace, answers)
         replay_seconds += perf_counter() - start
@@ -90,7 +99,7 @@ def run_query(engine, sql, work, budget, trials, rng, log):
         if any(stock_graph.get(index) != scope for index, scope in current_graph.items()):
             raise RuntimeError("The bound join graph changed between planning passes")
         misses = [key(event) for event in events if event["ev"] == "miss"]
-        log({"pass": attempt, "events": events})
+        log({"pass": attempt, "events": events if not misses else [event for event in events if event["ev"] == "miss"]})
 
         if not misses:
             final = json.loads(engine.check(process).stdout)
@@ -134,7 +143,7 @@ def run_query(engine, sql, work, budget, trials, rng, log):
                 output.write(f"{index} [{','.join(map(str, relations))}] {count}\n")
         log({"request": misses[0], "scopes": scopes, "exact": count,
              "expression": expression, "count_sql": count_sql})
-    raise AssertionError("Cardinality replay exceeded its request budget")
+        attempt += 1
 
 
 def plan_shape(value):
@@ -175,23 +184,34 @@ def main():
     parser.add_argument("database", type=Path)
     parser.add_argument("queries", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--budget", type=int, default=128)
+    parser.add_argument("--budget", type=int)
     parser.add_argument("--trials", type=int, default=3)
-    parser.add_argument("--timeout", type=float, default=12)
+    parser.add_argument("--timeout", type=float)
+    parser.add_argument("--resume", type=Path, help="Reuse answers and completed queries from the previous result file")
     parser.add_argument("--memory", default="8GB")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--query", action="append")
     args = parser.parse_args()
-    if args.budget < 1 or args.trials < 1:
+    if (args.budget is not None and args.budget < 1) or args.trials < 1:
         parser.error("Budget and trials must be positive")
     queries = sorted(path for path in args.queries.iterdir() if QUERY_ID.fullmatch(path.name))
     if len(queries) != 113:
         parser.error(f"Expected all 113 original JOB queries, found {len(queries)}")
     engine = Engine(args.binary, args.database, args.memory, args.timeout)
+    previous, seeds = resume_answers(args.resume, "exact")
     with args.output.open("x") as output, args.output.with_suffix(".requests.jsonl").open("x") as log:
         for path in queries:
             query_id = path.stem
             if args.query and query_id not in args.query:
+                continue
+            seed_answers = seeds.get(query_id, [])
+            for answer in seed_answers:
+                log.write(json.dumps(answer) + "\n")
+            log.flush()
+            if previous.get(query_id, {}).get("status") == "ok":
+                output.write(json.dumps(previous[query_id]) + "\n")
+                output.flush()
+                print(query_id, "reused", flush=True)
                 continue
             sql = re.sub(r"\bat(?=[.,])", "at_", path.read_text()).strip()
             rng = random.Random(f"cardinality/{args.seed}/{query_id}")
@@ -202,7 +222,7 @@ def main():
 
             try:
                 with tempfile.TemporaryDirectory() as work:
-                    result = run_query(engine, sql, Path(work), args.budget, args.trials, rng, log_request)
+                    result = run_query(engine, sql, Path(work), args.budget, args.trials, rng, log_request, seed_answers)
             except (RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
                 result = {"status": "error", "error": str(error)}
             record = {"query": query_id, "budget": args.budget, "trials": args.trials,
