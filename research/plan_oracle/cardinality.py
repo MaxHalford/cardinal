@@ -89,7 +89,9 @@ def run_query(engine, sql, work, budget, trials, rng, log, seed_answers):
         for (index, relations), value in entries.items()
     ))
     replay_seconds = count_seconds = 0
-    exposed = sorted(set(entries) - stock_requests)
+    seeded_requests = {(record["request"][0], tuple(record["request"][1]))
+                       for record in seed_answers}
+    exposed = sorted(seeded_requests - stock_requests)
     attempt = len(seed_answers)
     while True:
         start = perf_counter()
