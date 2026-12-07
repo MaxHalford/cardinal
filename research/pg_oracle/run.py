@@ -183,18 +183,22 @@ def replay_cost(args, sql, cache, requests, qid):
         start = perf_counter()
         plan = json.loads(checked(run_sql(args, f"{EXPLAIN} {sql}", extra=forced)))[0]
         samples = []
+        rows = set()
         for trial in range(3):
             executed = json.loads(checked(run_sql(args, f"{MEASURE_PATH} {sql}", extra=forced)))[0]
             if shape(executed["Plan"]) != shape(plan["Plan"]):
                 raise RuntimeError("Captured path changed during execution")
+            rows.add(executed["Oracle Rows"])
             if trial:
                 samples.append((executed["Oracle Startup"], executed["Oracle Total"]))
+        if len(rows) != 1:
+            raise RuntimeError("Captured path returned different row counts")
         elapsed = perf_counter() - start
         collection_seconds += elapsed
         startup = sum(sample[0] for sample in samples) / len(samples)
         total = sum(sample[1] for sample in samples) / len(samples)
         emit(requests, {"query": qid, "event": "answer", "key": key, "plan": plan,
-                        "serialized_plan": serialized, "samples_ms": samples,
+                        "serialized_plan": serialized, "samples_ms": samples, "rows": rows.pop(),
                         "startup_ms": startup, "total_ms": total, "seconds": elapsed})
         with cache.open("a") as out:
             out.write(f"{key} {startup:.17g} {total:.17g}\n")

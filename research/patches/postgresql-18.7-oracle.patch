@@ -1,5 +1,5 @@
 diff --git a/src/backend/commands/explain.c b/src/backend/commands/explain.c
-index 15ef330..4671299 100644
+index 15ef330..10b7a6f 100644
 --- a/src/backend/commands/explain.c
 +++ b/src/backend/commands/explain.c
 @@ -13,6 +13,8 @@
@@ -11,11 +11,12 @@ index 15ef330..4671299 100644
  #include "access/xact.h"
  #include "catalog/pg_type.h"
  #include "commands/createas.h"
-@@ -501,13 +503,18 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
+@@ -501,13 +503,19 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
  	QueryDesc  *queryDesc;
  	instr_time	starttime;
  	double		totaltime = 0;
 +	double		oracle_startup = 0;
++	uint64		oracle_rows = 0;
 +	const char *captured = GetConfigOptionByName("cardinal_oracle.captured", NULL, true);
 +	bool		oracle_timing = es->analyze && captured && *captured;
  	int			eflags;
@@ -31,10 +32,12 @@ index 15ef330..4671299 100644
  		instrument_option |= INSTRUMENT_TIMER;
  	else if (es->analyze)
  		instrument_option |= INSTRUMENT_ROWS;
-@@ -575,6 +582,17 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
+@@ -575,11 +583,25 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
  		else
  			dir = ForwardScanDirection;
  
+-		/* run the plan */
+-		ExecutorRun(queryDesc, dir, 0);
 +		/* Measure time to the first tuple before draining the same executor. */
 +		if (oracle_timing)
 +		{
@@ -46,10 +49,18 @@ index 15ef330..4671299 100644
 +			oracle_startup = INSTR_TIME_GET_DOUBLE(first_tuple);
 +		}
 +
- 		/* run the plan */
- 		ExecutorRun(queryDesc, dir, 0);
++		/* An exhausted scan may restart if called a second time. */
++		if (!oracle_timing || queryDesc->estate->es_processed != 0)
++			ExecutorRun(queryDesc, dir, 0);
  
-@@ -678,6 +696,11 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
+ 		/* run cleanup too */
+ 		ExecutorFinish(queryDesc);
++		if (oracle_timing)
++			oracle_rows = queryDesc->estate->es_total_processed;
+ 
+ 		/* We can't run ExecutorEnd 'till we're done printing the stats... */
+ 		totaltime += elapsed_time(&starttime);
+@@ -678,6 +700,12 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
  		ExplainPropertyFloat("Execution Time", "ms", 1000.0 * totaltime, 3,
  							 es);
  
@@ -57,6 +68,7 @@ index 15ef330..4671299 100644
 +	{
 +		ExplainPropertyFloat("Oracle Startup", "ms", oracle_startup * 1000, 6, es);
 +		ExplainPropertyFloat("Oracle Total", "ms", totaltime * 1000, 6, es);
++		ExplainPropertyUInteger("Oracle Rows", NULL, oracle_rows, es);
 +	}
  	ExplainCloseGroup("Query", NULL, true, es);
  }
