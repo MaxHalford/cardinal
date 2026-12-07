@@ -31,7 +31,7 @@ EXPLAIN = "EXPLAIN (FORMAT JSON, VERBOSE, SETTINGS)"
 ANALYZE = "EXPLAIN (ANALYZE, FORMAT JSON, VERBOSE, SETTINGS, TIMING OFF, BUFFERS)"
 MEASURE_PATH = "EXPLAIN (ANALYZE, FORMAT JSON, VERBOSE, SETTINGS, TIMING OFF, BUFFERS OFF)"
 STANDALONE = {"cardinal_oracle.standalone": "on"}
-COUNT_SETTINGS = {"enable_nestloop": "off"}
+COUNT_SETTINGS = {"enable_nestloop": "off", "max_parallel_workers_per_gather": "4"}
 
 
 def run_sql(args, sql, counts=None, trace=False, extra=None):
