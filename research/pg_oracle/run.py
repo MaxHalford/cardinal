@@ -31,6 +31,7 @@ EXPLAIN = "EXPLAIN (FORMAT JSON, VERBOSE, SETTINGS)"
 ANALYZE = "EXPLAIN (ANALYZE, FORMAT JSON, VERBOSE, SETTINGS, TIMING OFF, BUFFERS)"
 MEASURE_PATH = "EXPLAIN (ANALYZE, FORMAT JSON, VERBOSE, SETTINGS, TIMING OFF, BUFFERS OFF)"
 STANDALONE = {"cardinal_oracle.standalone": "on"}
+COUNT_SETTINGS = {"enable_nestloop": "off"}
 
 
 def run_sql(args, sql, counts=None, trace=False, extra=None):
@@ -146,7 +147,7 @@ def replay(args, sql, cache, requests, qid, known_counts):
             count = known_counts[expression]
         else:
             start = perf_counter()
-            count = int(checked(run_sql(args, expressions["grouped"] + ";")))
+            count = int(checked(run_sql(args, expressions["grouped"] + ";", extra=COUNT_SETTINGS)))
             elapsed = perf_counter() - start
             collection_seconds += elapsed
             known_counts[expression] = count
@@ -154,7 +155,8 @@ def replay(args, sql, cache, requests, qid, known_counts):
             raise RuntimeError("Exact count exceeds planner precision")
         emit(requests, {"query": qid, "event": "answer", "key": key,
                         "sql": expression, "grouped_sql": expressions["grouped"],
-                        "count": count, "seconds": elapsed, "reused": reused})
+                        "count": count, "seconds": elapsed, "reused": reused,
+                        "count_settings": COUNT_SETTINGS if not reused else None})
         with cache.open("a") as out:
             out.write(f"{key} {count}\n")
         answers[key] = count
