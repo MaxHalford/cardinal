@@ -27,3 +27,6 @@ for treatment in cardinality cost; do
     run_suite stats "$stats_db" "$stats_queries" "$stats_manifest" "$treatment"
     run_suite job "$job_db" "$job_queries" "$job_manifest" "$treatment"
 done
+
+"$python" "$script_dir/summarize.py" "$PGORACLE_OUTPUT" \
+    "$PGORACLE_OUTPUT/coverage.csv" --require-complete
