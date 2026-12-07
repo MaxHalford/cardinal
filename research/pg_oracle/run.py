@@ -111,7 +111,7 @@ def queries(args):
     return rows
 
 
-def replay(args, sql, cache, requests, qid):
+def replay(args, sql, cache, requests, qid, known_counts):
     answers = {}
     if cache.exists():
         for key, value in (line.split() for line in cache.read_text().splitlines()):
@@ -140,18 +140,39 @@ def replay(args, sql, cache, requests, qid):
         expression = expressions["plain"]
         if key in answers or hashlib.md5(expression.encode()).hexdigest() != key:
             raise RuntimeError("Invalid cache-miss identifier")
-        start = perf_counter()
-        count = int(checked(run_sql(args, expressions["grouped"] + ";")))
-        elapsed = perf_counter() - start
-        collection_seconds += elapsed
+        reused = expression in known_counts
+        elapsed = 0.0
+        if reused:
+            count = known_counts[expression]
+        else:
+            start = perf_counter()
+            count = int(checked(run_sql(args, expressions["grouped"] + ";")))
+            elapsed = perf_counter() - start
+            collection_seconds += elapsed
+            known_counts[expression] = count
         if count < 0 or int(float(count)) != count:
             raise RuntimeError("Exact count exceeds planner precision")
         emit(requests, {"query": qid, "event": "answer", "key": key,
                         "sql": expression, "grouped_sql": expressions["grouped"],
-                        "count": count, "seconds": elapsed})
+                        "count": count, "seconds": elapsed, "reused": reused})
         with cache.open("a") as out:
             out.write(f"{key} {count}\n")
         answers[key] = count
+
+
+def load_known_counts(path):
+    known = {}
+    if path.exists():
+        with path.open() as records:
+            for line in records:
+                event = json.loads(line)
+                if event["event"] != "answer":
+                    continue
+                sql, count = event["sql"], event["count"]
+                if (hashlib.md5(sql.encode()).hexdigest() != event["key"]
+                        or known.setdefault(sql, count) != count):
+                    raise RuntimeError("Conflicting oracle evidence in the request log")
+    return known
 
 
 def replay_cost(args, sql, cache, requests, qid):
@@ -266,6 +287,7 @@ def main():
     if result_path.exists():
         completed = {row["query"] for row in map(json.loads, result_path.read_text().splitlines())
                      if row["status"] == "ok"}
+    known_counts = {} if cost else load_known_counts(request_path)
     with request_path.open("a") as requests, result_path.open("a") as results:
         for qid, sql, expected in rows:
             if (args.query and qid not in args.query) or qid in completed:
@@ -275,8 +297,11 @@ def main():
                 stock = json.loads(checked(run_sql(
                     args, f"{EXPLAIN} {sql}", extra=STANDALONE if cost else None
                 )))[0]
-                inject = replay_cost if cost else replay
-                exact, count, collection, planning = inject(args, sql, cache, requests, qid)
+                if cost:
+                    outcome = replay_cost(args, sql, cache, requests, qid)
+                else:
+                    outcome = replay(args, sql, cache, requests, qid, known_counts)
+                exact, count, collection, planning = outcome
                 values, samples = compare(args, qid, sql, expected, cache, stock, exact, cost)
                 emit(results, {"query": qid, "status": "ok", "requests": count,
                                "stock_plan": stock, "exact_plan": exact, "results": values,

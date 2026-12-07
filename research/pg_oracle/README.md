@@ -12,6 +12,7 @@ Use JOB at `a39603662e023e449cb2121997a5034df9e02ebf` and STATS-CEB at
   of each requested relation. Group join inputs by the columns in their join
   predicates and multiply group multiplicities using PostgreSQL `numeric`.
   Preserve the native one-row floor for zero. Retain the native cost model.
+  Reuse counts for identical bound SQL within the same benchmark database.
   The treatment covers unparameterized logical output counts. Other statistics,
   parameterized row estimates, and selectivity estimates inside cost formulas
   remain native.
