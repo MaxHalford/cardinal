@@ -118,16 +118,32 @@ def replay(args, sql, cache, requests, qid, known_counts):
         for key, value in (line.split() for line in cache.read_text().splitlines()):
             answers[key] = int(value)
     cache.touch(exist_ok=True)
+    if any(key not in known_counts or known_counts[key]["count"] != value
+           for key, value in answers.items()):
+        raise RuntimeError("The per-query cache differs from its request log")
+    injection = cache.with_suffix(".inject")
+    with injection.open("w") as out:
+        for key, event in known_counts.items():
+            out.write(f"{key} {event['count']}\n")
     collection_seconds = 0.0
     planning_seconds = 0.0
     while True:
         start = perf_counter()
-        planning = run_sql(args, f"{EXPLAIN} {sql}", cache, trace=True)
+        planning = run_sql(args, f"{EXPLAIN} {sql}", injection, trace=True)
         planning_seconds += perf_counter() - start
         misses = MISS.findall(planning.stderr)
+        hits = HIT.findall(planning.stderr)
+        with cache.open("a") as out:
+            for key in dict.fromkeys(hits):
+                if key in answers:
+                    continue
+                answer = known_counts[key]
+                emit(requests, answer | {"query": qid, "seconds": 0.0, "reused": True,
+                                         "count_settings": None})
+                out.write(f"{key} {answer['count']}\n")
+                answers[key] = answer["count"]
         if not misses:
             final = json.loads(checked(planning))[0]
-            hits = HIT.findall(planning.stderr)
             if not hits or not set(hits).issubset(answers):
                 raise RuntimeError("The final pass did not prove oracle coverage")
             emit(requests, {"query": qid, "event": "complete", "hits": hits})
@@ -139,26 +155,24 @@ def replay(args, sql, cache, requests, qid, known_counts):
         if isinstance(expressions, str):
             expressions = {"plain": expressions, "grouped": expressions}
         expression = expressions["plain"]
-        if key in answers or hashlib.md5(expression.encode()).hexdigest() != key:
+        if key in known_counts or hashlib.md5(expression.encode()).hexdigest() != key:
             raise RuntimeError("Invalid cache-miss identifier")
-        reused = expression in known_counts
-        elapsed = 0.0
-        if reused:
-            count = known_counts[expression]
-        else:
-            start = perf_counter()
-            count = int(checked(run_sql(args, expressions["grouped"] + ";", extra=COUNT_SETTINGS)))
-            elapsed = perf_counter() - start
-            collection_seconds += elapsed
-            known_counts[expression] = count
+        start = perf_counter()
+        count = int(checked(run_sql(args, expressions["grouped"] + ";", extra=COUNT_SETTINGS)))
+        elapsed = perf_counter() - start
+        collection_seconds += elapsed
         if count < 0 or int(float(count)) != count:
             raise RuntimeError("Exact count exceeds planner precision")
-        emit(requests, {"query": qid, "event": "answer", "key": key,
-                        "sql": expression, "grouped_sql": expressions["grouped"],
-                        "count": count, "seconds": elapsed, "reused": reused,
-                        "count_settings": COUNT_SETTINGS if not reused else None})
+        answer = {"query": qid, "event": "answer", "key": key,
+                  "sql": expression, "grouped_sql": expressions["grouped"],
+                  "count": count, "seconds": elapsed, "reused": False,
+                  "count_settings": COUNT_SETTINGS}
+        emit(requests, answer)
         with cache.open("a") as out:
             out.write(f"{key} {count}\n")
+        with injection.open("a") as out:
+            out.write(f"{key} {count}\n")
+        known_counts[key] = answer
         answers[key] = count
 
 
@@ -170,9 +184,10 @@ def load_known_counts(path):
                 event = json.loads(line)
                 if event["event"] != "answer":
                     continue
-                sql, count = event["sql"], event["count"]
-                if (hashlib.md5(sql.encode()).hexdigest() != event["key"]
-                        or known.setdefault(sql, count) != count):
+                key = event["key"]
+                first = known.setdefault(key, event)
+                if (hashlib.md5(event["sql"].encode()).hexdigest() != key
+                        or first["sql"] != event["sql"] or first["count"] != event["count"]):
                     raise RuntimeError("Conflicting oracle evidence in the request log")
     return known
 

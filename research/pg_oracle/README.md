@@ -12,7 +12,8 @@ Use JOB at `a39603662e023e449cb2121997a5034df9e02ebf` and STATS-CEB at
   of each requested relation. Group join inputs by the columns in their join
   predicates and multiply group multiplicities using PostgreSQL `numeric`.
   Preserve the native one-row floor for zero. Retain the native cost model.
-  Reuse counts for identical bound SQL within the same benchmark database.
+  Seed replay with counts for identical bound SQL from the same benchmark
+  database. Record each reused answer when PostgreSQL requests it.
   The collector discourages nested loops and allows up to four parallel
   workers for grouped counts. The request log records the settings.
   Benchmark queries use their original serial settings.
