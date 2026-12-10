@@ -11,6 +11,8 @@ import re
 import subprocess
 from time import perf_counter
 
+from count_sql import split_components
+
 
 SETTINGS = {
     "jit": "off",
@@ -157,14 +159,16 @@ def replay(args, sql, cache, requests, qid, known_counts):
         expression = expressions["plain"]
         if key in known_counts or hashlib.md5(expression.encode()).hexdigest() != key:
             raise RuntimeError("Invalid cache-miss identifier")
+        count_sql = split_components(expressions["grouped"])
         start = perf_counter()
-        count = int(checked(run_sql(args, expressions["grouped"] + ";", extra=COUNT_SETTINGS)))
+        count = int(checked(run_sql(args, count_sql + ";", extra=COUNT_SETTINGS)))
         elapsed = perf_counter() - start
         collection_seconds += elapsed
         if count < 0 or int(float(count)) != count:
             raise RuntimeError("Exact count exceeds planner precision")
         answer = {"query": qid, "event": "answer", "key": key,
                   "sql": expression, "grouped_sql": expressions["grouped"],
+                  "executed_sql": count_sql,
                   "count": count, "seconds": elapsed, "reused": False,
                   "count_settings": COUNT_SETTINGS}
         emit(requests, answer)

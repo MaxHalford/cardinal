@@ -11,6 +11,7 @@ Use JOB at `a39603662e023e449cb2121997a5034df9e02ebf` and STATS-CEB at
   relations in `costsize.c`. Execute exact counts for the bound restrictions
   of each requested relation. Group join inputs by the columns in their join
   predicates and multiply group multiplicities using PostgreSQL `numeric`.
+  Count disconnected equality components separately and multiply their counts.
   Preserve the native one-row floor for zero. Retain the native cost model.
   Seed replay with counts for identical bound SQL from the same benchmark
   database. Record each reused answer when PostgreSQL requests it.
