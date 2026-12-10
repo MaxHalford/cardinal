@@ -1,0 +1,613 @@
+diff --git a/src/backend/commands/explain.c b/src/backend/commands/explain.c
+index 15ef330..10b7a6f 100644
+--- a/src/backend/commands/explain.c
++++ b/src/backend/commands/explain.c
+@@ -13,6 +13,8 @@
+  */
+ #include "postgres.h"
+ 
++#include "utils/guc.h"
++
+ #include "access/xact.h"
+ #include "catalog/pg_type.h"
+ #include "commands/createas.h"
+@@ -501,13 +503,19 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
+ 	QueryDesc  *queryDesc;
+ 	instr_time	starttime;
+ 	double		totaltime = 0;
++	double		oracle_startup = 0;
++	uint64		oracle_rows = 0;
++	const char *captured = GetConfigOptionByName("cardinal_oracle.captured", NULL, true);
++	bool		oracle_timing = es->analyze && captured && *captured;
+ 	int			eflags;
+ 	int			instrument_option = 0;
+ 	SerializeMetrics serializeMetrics = {0};
+ 
+ 	Assert(plannedstmt->commandType != CMD_UTILITY);
+ 
+-	if (es->analyze && es->timing)
++	if (oracle_timing)
++		instrument_option = 0;
++	else if (es->analyze && es->timing)
+ 		instrument_option |= INSTRUMENT_TIMER;
+ 	else if (es->analyze)
+ 		instrument_option |= INSTRUMENT_ROWS;
+@@ -575,11 +583,25 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
+ 		else
+ 			dir = ForwardScanDirection;
+ 
+-		/* run the plan */
+-		ExecutorRun(queryDesc, dir, 0);
++		/* Measure time to the first tuple before draining the same executor. */
++		if (oracle_timing)
++		{
++			instr_time first_tuple;
++
++			ExecutorRun(queryDesc, ForwardScanDirection, 1);
++			INSTR_TIME_SET_CURRENT(first_tuple);
++			INSTR_TIME_SUBTRACT(first_tuple, starttime);
++			oracle_startup = INSTR_TIME_GET_DOUBLE(first_tuple);
++		}
++
++		/* An exhausted scan may restart if called a second time. */
++		if (!oracle_timing || queryDesc->estate->es_processed != 0)
++			ExecutorRun(queryDesc, dir, 0);
+ 
+ 		/* run cleanup too */
+ 		ExecutorFinish(queryDesc);
++		if (oracle_timing)
++			oracle_rows = queryDesc->estate->es_total_processed;
+ 
+ 		/* We can't run ExecutorEnd 'till we're done printing the stats... */
+ 		totaltime += elapsed_time(&starttime);
+@@ -678,6 +700,12 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
+ 		ExplainPropertyFloat("Execution Time", "ms", 1000.0 * totaltime, 3,
+ 							 es);
+ 
++	if (oracle_timing)
++	{
++		ExplainPropertyFloat("Oracle Startup", "ms", oracle_startup * 1000, 6, es);
++		ExplainPropertyFloat("Oracle Total", "ms", totaltime * 1000, 6, es);
++		ExplainPropertyUInteger("Oracle Rows", NULL, oracle_rows, es);
++	}
+ 	ExplainCloseGroup("Query", NULL, true, es);
+ }
+ 
+diff --git a/src/backend/optimizer/path/costsize.c b/src/backend/optimizer/path/costsize.c
+index a290a3e..646973a 100644
+--- a/src/backend/optimizer/path/costsize.c
++++ b/src/backend/optimizer/path/costsize.c
+@@ -82,6 +82,17 @@
+ 
+ #include "postgres.h"
+ 
++#include <inttypes.h>
++
++#include "common/md5.h"
++#include "storage/fd.h"
++#include "utils/builtins.h"
++#include "utils/guc.h"
++#include "utils/hsearch.h"
++#include "utils/json.h"
++#include "utils/lsyscache.h"
++#include "utils/ruleutils.h"
++
+ #include <limits.h>
+ #include <math.h>
+ 
+@@ -5345,10 +5356,179 @@ approx_tuple_count(PlannerInfo *root, JoinPath *path, List *quals)
+  *	width: the estimated average output tuple width in bytes.
+  *	baserestrictcost: estimated cost of evaluating baserestrictinfo clauses.
+  */
++typedef struct OracleCardinality
++{
++	char key[33];
++	uint64 rows;
++} OracleCardinality;
++
++static HTAB *
++load_oracle_counts(PlannerInfo *root, const char *path)
++{
++	HASHCTL ctl = {0};
++	HTAB *counts;
++	FILE *file;
++	char key[33];
++	uint64 rows;
++	int scanned;
++
++	if (!superuser())
++		elog(ERROR, "oracle count cache requires a superuser");
++	ctl.keysize = sizeof(key);
++	ctl.entrysize = sizeof(OracleCardinality);
++	ctl.hcxt = root->planner_cxt;
++	counts = hash_create("cardinal oracle", 128, &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
++	file = AllocateFile(path, "r");
++	if (!file)
++		ereport(ERROR, (errcode_for_file_access(), errmsg("could not open oracle cache: %m")));
++	while ((scanned = fscanf(file, "%32[0-9a-f] %" SCNu64 " ", key, &rows)) == 2)
++	{
++		bool found;
++		OracleCardinality *entry = hash_search(counts, key, HASH_ENTER, &found);
++
++		if (strlen(key) != 32 || (found && entry->rows != rows))
++			elog(ERROR, "invalid or conflicting oracle cache key");
++		entry->rows = rows;
++	}
++	if (scanned != EOF || ferror(file))
++		elog(ERROR, "could not read oracle cache");
++	FreeFile(file);
++	return counts;
++}
++
++/* Group each input by its join keys and multiply exact group multiplicities. */
++static char *
++oracle_group_count(PlannerInfo *root, RelOptInfo *rel, List *context, List *names)
++{
++	StringInfoData from;
++	StringInfoData product;
++	StringInfoData joins;
++	int rtindex = -1;
++	ListCell *lc;
++
++	initStringInfo(&from);
++	initStringInfo(&product);
++	initStringInfo(&joins);
++	foreach(lc, rel->oracle_clauses)
++	{
++		RestrictInfo *clause = lfirst_node(RestrictInfo, lc);
++
++		if (bms_membership(clause->clause_relids) != BMS_SINGLETON)
++			appendStringInfo(&joins, "%s(%s)", joins.len ? " AND " : " WHERE ",
++							 deparse_expression((Node *) clause->clause, context, true, false));
++	}
++
++	while ((rtindex = bms_next_member(rel->relids, rtindex)) >= 0)
++	{
++		RangeTblEntry *rte = planner_rt_fetch(rtindex, root);
++		const char *alias = quote_identifier(list_nth(names, rtindex - 1));
++		char *qualified = quote_qualified_identifier(get_namespace_name(get_rel_namespace(rte->relid)),
++													get_rel_name(rte->relid));
++		StringInfoData keys;
++		StringInfoData filters;
++		List *vars = NIL;
++		ListCell *vc;
++
++		initStringInfo(&keys);
++		initStringInfo(&filters);
++		foreach(lc, rel->oracle_clauses)
++		{
++			RestrictInfo *clause = lfirst_node(RestrictInfo, lc);
++
++			if (!bms_is_member(rtindex, clause->clause_relids))
++				continue;
++			if (bms_membership(clause->clause_relids) == BMS_SINGLETON)
++				appendStringInfo(&filters, "%s(%s)", filters.len ? " AND " : " WHERE ",
++								 deparse_expression((Node *) clause->clause, context, true, false));
++			else
++				vars = list_union(vars, pull_var_clause((Node *) clause->clause, 0));
++		}
++		foreach(vc, vars)
++		{
++			Var *var = lfirst_node(Var, vc);
++
++			if (var->varno != rtindex)
++				continue;
++			if (var->varattno <= 0 || var->varlevelsup != 0)
++				elog(ERROR, "oracle grouping requires ordinary column references");
++			appendStringInfo(&keys, "%s%s.%s", keys.len ? ", " : "", alias,
++							 quote_identifier(get_attname(rte->relid, var->varattno, false)));
++		}
++		appendStringInfo(&product, "%s%s.__cardinal_oracle_multiplicity::numeric",
++						 product.len ? " * " : "", alias);
++		appendStringInfo(&from, "%s(SELECT %s%scount(*) AS __cardinal_oracle_multiplicity FROM %s AS %s%s%s%s) AS %s",
++						 from.len ? ", " : "", keys.data, keys.len ? ", " : "", qualified, alias,
++						 filters.data, keys.len ? " GROUP BY " : "", keys.data, alias);
++	}
++	return psprintf("SELECT coalesce(sum(%s), 0) FROM %s%s", product.data, from.data, joins.data);
++}
++
++static double
++oracle_count(PlannerInfo *root, RelOptInfo *rel, const char *cache)
++{
++	List *names;
++	List *context = deparse_oracle_context(root->parse, &names);
++	StringInfoData sql;
++	char key[33];
++	const char *error;
++	int rtindex = -1;
++	bool first = true;
++	ListCell *cell;
++	OracleCardinality *entry;
++
++	initStringInfo(&sql);
++	appendStringInfoString(&sql, "SELECT count(*) FROM ");
++	while ((rtindex = bms_next_member(rel->relids, rtindex)) >= 0)
++	{
++		RangeTblEntry *rte = planner_rt_fetch(rtindex, root);
++		char *qualified;
++
++		if (rte->rtekind != RTE_RELATION || rte->tablesample)
++			elog(ERROR, "oracle requires ordinary table relations");
++		qualified = quote_qualified_identifier(get_namespace_name(get_rel_namespace(rte->relid)),
++											  get_rel_name(rte->relid));
++		appendStringInfo(&sql, "%s%s AS %s", first ? "" : ", ", qualified,
++						 quote_identifier(list_nth(names, rtindex - 1)));
++		first = false;
++	}
++	first = true;
++	foreach(cell, rel->oracle_clauses)
++	{
++		RestrictInfo *clause = lfirst_node(RestrictInfo, cell);
++
++		appendStringInfo(&sql, "%s(%s)", first ? " WHERE " : " AND ",
++						 deparse_expression((Node *) clause->clause, context, true, false));
++		first = false;
++	}
++	if (!pg_md5_hash(sql.data, sql.len, key, &error))
++		elog(ERROR, "could not hash oracle request: %s", error);
++	if (!root->cardinality_oracle)
++		root->cardinality_oracle = load_oracle_counts(root, cache);
++	entry = hash_search(root->cardinality_oracle, key, HASH_FIND, NULL);
++	if (!entry)
++	{
++		StringInfoData request;
++
++		initStringInfo(&request);
++		appendStringInfoString(&request, "{\"plain\":");
++		escape_json(&request, sql.data);
++		appendStringInfoString(&request, ",\"grouped\":");
++		escape_json(&request, bms_membership(rel->relids) == BMS_SINGLETON ?
++					sql.data : oracle_group_count(root, rel, context, names));
++		appendStringInfoChar(&request, '}');
++		ereport(ERROR, (errmsg("cardinal oracle miss %s", key), errdetail_internal("%s", request.data)));
++	}
++	if ((uint64) (double) entry->rows != entry->rows || entry->rows > PG_INT64_MAX)
++		elog(ERROR, "oracle answer cannot be represented exactly");
++	elog(DEBUG1, "cardinal oracle hit %s", key);
++	return clamp_row_est((double) entry->rows);
++}
++
+ void
+ set_baserel_size_estimates(PlannerInfo *root, RelOptInfo *rel)
+ {
+ 	double		nrows;
++	const char *cache = GetConfigOptionByName("cardinal_oracle.counts", NULL, true);
+ 
+ 	/* Should only be applied to base relations */
+ 	Assert(rel->relid > 0);
+@@ -5361,6 +5541,11 @@ set_baserel_size_estimates(PlannerInfo *root, RelOptInfo *rel)
+ 							   NULL);
+ 
+ 	rel->rows = clamp_row_est(nrows);
++	if (cache && *cache)
++	{
++		rel->oracle_clauses = rel->baserestrictinfo;
++		rel->rows = oracle_count(root, rel, cache);
++	}
+ 
+ 	cost_qual_eval(&rel->baserestrictcost, rel->baserestrictinfo, root);
+ 
+@@ -5431,6 +5616,19 @@ set_joinrel_size_estimates(PlannerInfo *root, RelOptInfo *rel,
+ 						   SpecialJoinInfo *sjinfo,
+ 						   List *restrictlist)
+ {
++	const char *cache = GetConfigOptionByName("cardinal_oracle.counts", NULL, true);
++
++	if (cache && *cache)
++	{
++		if (root->query_level != 1 || sjinfo->jointype != JOIN_INNER ||
++			!bms_is_subset(rel->relids, root->all_baserels))
++			elog(ERROR, "oracle supports only flat inner joins");
++		rel->oracle_clauses = list_concat_copy(outer_rel->oracle_clauses, inner_rel->oracle_clauses);
++		rel->oracle_clauses = list_concat(rel->oracle_clauses, restrictlist);
++		rel->rows = oracle_count(root, rel, cache);
++		return;
++	}
++
+ 	rel->rows = calc_joinrel_size_estimate(root,
+ 										   rel,
+ 										   outer_rel,
+diff --git a/src/backend/optimizer/plan/createplan.c b/src/backend/optimizer/plan/createplan.c
+index cf631a5..737f2ef 100644
+--- a/src/backend/optimizer/plan/createplan.c
++++ b/src/backend/optimizer/plan/createplan.c
+@@ -384,6 +384,40 @@ create_plan(PlannerInfo *root, Path *best_path)
+ 	return plan;
+ }
+ 
++/* Isolate plan construction from the enumerator's live planner workspace. */
++PlannedStmt *
++cardinal_path_plan(PlannerInfo *root, Path *path)
++{
++	PlannerInfo shadow = *root;
++	PlannerGlobal global = *root->glob;
++	PlannedStmt *stmt = makeNode(PlannedStmt);
++	Plan *plan;
++
++	if (root->query_level != 1 || root->parse->commandType != CMD_SELECT ||
++		root->init_plans || global.subplans || global.paramExecTypes ||
++		global.finalrtable || path->param_info || path->parallel_aware)
++		elog(ERROR, "unsupported standalone oracle path");
++
++	shadow.glob = &global;
++	shadow.curOuterRels = NULL;
++	shadow.curOuterParams = NIL;
++	shadow.plan_params = NIL;
++	plan = create_plan_recurse(&shadow, path, CP_EXACT_TLIST);
++	if (shadow.curOuterParams != NIL)
++		elog(ERROR, "oracle path has unresolved outer parameters");
++	if (global.paramExecTypes)
++		SS_finalize_plan(&shadow, plan);
++	stmt->commandType = CMD_SELECT;
++	stmt->canSetTag = true;
++	stmt->planTree = set_plan_references(&shadow, plan);
++	stmt->rtable = global.finalrtable;
++	stmt->permInfos = global.finalrteperminfos;
++	stmt->unprunableRelids = bms_difference(global.allRelids, global.prunableRelids);
++	stmt->relationOids = global.relationOids;
++	stmt->paramExecTypes = global.paramExecTypes;
++	return stmt;
++}
++
+ /*
+  * create_plan_recurse
+  *	  Recursive guts of create_plan().
+diff --git a/src/backend/optimizer/plan/planner.c b/src/backend/optimizer/plan/planner.c
+index d7959a4..c7ed076 100644
+--- a/src/backend/optimizer/plan/planner.c
++++ b/src/backend/optimizer/plan/planner.c
+@@ -15,6 +15,10 @@
+ 
+ #include "postgres.h"
+ 
++#include "utils/guc.h"
++
++#include "storage/fd.h"
++
+ #include <limits.h>
+ #include <math.h>
+ 
+@@ -323,6 +327,34 @@ planner(Query *parse, const char *query_string, int cursorOptions,
+ 	return result;
+ }
+ 
++/* Load a captured candidate while the original SELECT's relations are locked. */
++static PlannedStmt *
++oracle_captured_plan(const char *path, Query *query)
++{
++	FILE *file;
++	StringInfoData input;
++	char buffer[8192];
++	size_t read;
++	PlannedStmt *plan;
++
++	if (!superuser() || query->commandType != CMD_SELECT || query->hasModifyingCTE ||
++		query->utilityStmt != NULL || query->rowMarks != NIL)
++		elog(ERROR, "oracle plan replay requires a superuser and a read-only SELECT");
++	file = AllocateFile(path, "r");
++	if (!file)
++		ereport(ERROR, (errcode_for_file_access(), errmsg("could not open oracle plan: %m")));
++	initStringInfo(&input);
++	while ((read = fread(buffer, 1, sizeof(buffer), file)) > 0)
++		appendBinaryStringInfo(&input, buffer, read);
++	if (ferror(file))
++		elog(ERROR, "could not read oracle plan");
++	FreeFile(file);
++	plan = castNode(PlannedStmt, stringToNode(input.data));
++	if (plan == NULL || plan->commandType != CMD_SELECT || plan->planTree == NULL)
++		elog(ERROR, "invalid oracle plan");
++	return plan;
++}
++
+ PlannedStmt *
+ standard_planner(Query *parse, const char *query_string, int cursorOptions,
+ 				 ParamListInfo boundParams)
+@@ -337,6 +369,11 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
+ 	ListCell   *lp,
+ 			   *lr;
+ 
++	const char *captured = GetConfigOptionByName("cardinal_oracle.captured", NULL, true);
++
++	if (captured && *captured)
++		return oracle_captured_plan(captured, parse);
++
+ 	/*
+ 	 * Set up global state for this planner invocation.  This data is needed
+ 	 * across all levels of sub-Query that might exist in the given command,
+diff --git a/src/backend/optimizer/util/pathnode.c b/src/backend/optimizer/util/pathnode.c
+index 413d258..4953296 100644
+--- a/src/backend/optimizer/util/pathnode.c
++++ b/src/backend/optimizer/util/pathnode.c
+@@ -14,6 +14,11 @@
+  */
+ #include "postgres.h"
+ 
++#include "common/md5.h"
++#include "storage/fd.h"
++#include "utils/guc.h"
++#include "utils/json.h"
++
+ #include <math.h>
+ 
+ #include "foreign/fdwapi.h"
+@@ -460,6 +465,64 @@ set_cheapest(RelOptInfo *parent_rel)
+  *
+  * Returns nothing, but modifies parent_rel->pathlist.
+  */
++/* The pilot compares only independently executable serial paths. */
++static bool
++standalone_paths(RelOptInfo *rel)
++{
++	const char *enabled = GetConfigOptionByName("cardinal_oracle.standalone", NULL, true);
++
++	return rel->oracle_root && enabled && strcmp(enabled, "on") == 0;
++}
++
++static void
++measure_oracle_path(RelOptInfo *rel, Path *path, const char *cache)
++{
++	MemoryContext context = AllocSetContextCreate(CurrentMemoryContext, "oracle path", ALLOCSET_DEFAULT_SIZES);
++	MemoryContext previous = MemoryContextSwitchTo(context);
++	PlannedStmt *stmt = cardinal_path_plan(rel->oracle_root, path);
++	char *serialized = nodeToString(stmt);
++	char key[33];
++	char cached_key[33];
++	const char *error;
++	FILE *file;
++	double startup;
++	double total;
++	int scanned;
++
++	if (!superuser())
++		elog(ERROR, "oracle cost cache requires a superuser");
++	if (!pg_md5_hash(serialized, strlen(serialized), key, &error))
++		elog(ERROR, "could not hash oracle plan: %s", error);
++	file = AllocateFile(cache, "r");
++	if (!file)
++		ereport(ERROR, (errcode_for_file_access(), errmsg("could not open oracle cost cache: %m")));
++	while ((scanned = fscanf(file, "%32[0-9a-f] %lf %lf ", cached_key, &startup, &total)) == 3)
++	{
++		if (strcmp(key, cached_key) != 0)
++			continue;
++
++		if (!isfinite(startup) || !isfinite(total) || startup < 0 || total < startup)
++			elog(ERROR, "invalid oracle cost");
++		path->startup_cost = startup;
++		path->total_cost = total;
++		FreeFile(file);
++		elog(DEBUG1, "cardinal cost hit %s", key);
++		MemoryContextSwitchTo(previous);
++		MemoryContextDelete(context);
++		return;
++	}
++	if (scanned != EOF || ferror(file))
++		elog(ERROR, "could not read oracle cost cache");
++	FreeFile(file);
++	{
++		StringInfoData request;
++
++		initStringInfo(&request);
++		escape_json(&request, serialized);
++		ereport(ERROR, (errmsg("cardinal cost miss %s", key), errdetail_internal("%s", request.data)));
++	}
++}
++
+ void
+ add_path(RelOptInfo *parent_rel, Path *new_path)
+ {
+@@ -474,6 +537,16 @@ add_path(RelOptInfo *parent_rel, Path *new_path)
+ 	 */
+ 	CHECK_FOR_INTERRUPTS();
+ 
++	if (standalone_paths(parent_rel))
++	{
++		const char *cache = GetConfigOptionByName("cardinal_oracle.costs", NULL, true);
++
++		if (new_path->param_info)
++			return;
++		if (cache && *cache)
++			measure_oracle_path(parent_rel, new_path, cache);
++	}
++
+ 	/* Pretend parameterized paths have no pathkeys, per comment above */
+ 	new_path_pathkeys = new_path->param_info ? NIL : new_path->pathkeys;
+ 
+@@ -702,6 +775,11 @@ add_path_precheck(RelOptInfo *parent_rel, int disabled_nodes,
+ 	/* Decide whether new path's startup cost is interesting */
+ 	consider_startup = required_outer ? parent_rel->consider_param_startup : parent_rel->consider_startup;
+ 
++	/* Native lower bounds cannot prune a measured-cost candidate. */
++	if (standalone_paths(parent_rel) &&
++		GetConfigOptionByName("cardinal_oracle.costs", NULL, true))
++		return required_outer == NULL;
++
+ 	foreach(p1, parent_rel->pathlist)
+ 	{
+ 		Path	   *old_path = (Path *) lfirst(p1);
+diff --git a/src/backend/optimizer/util/relnode.c b/src/backend/optimizer/util/relnode.c
+index 84c0425..13bd699 100644
+--- a/src/backend/optimizer/util/relnode.c
++++ b/src/backend/optimizer/util/relnode.c
+@@ -204,6 +204,7 @@ build_simple_rel(PlannerInfo *root, int relid, RelOptInfo *parent)
+ 	Assert(rte != NULL);
+ 
+ 	rel = makeNode(RelOptInfo);
++	rel->oracle_root = root;
+ 	rel->reloptkind = parent ? RELOPT_OTHER_MEMBER_REL : RELOPT_BASEREL;
+ 	rel->relids = bms_make_singleton(relid);
+ 	rel->rows = 0;
+@@ -700,6 +701,7 @@ build_join_rel(PlannerInfo *root,
+ 	 * Nope, so make one.
+ 	 */
+ 	joinrel = makeNode(RelOptInfo);
++	joinrel->oracle_root = root;
+ 	joinrel->reloptkind = RELOPT_JOINREL;
+ 	joinrel->relids = bms_copy(joinrelids);
+ 	joinrel->rows = 0;
+diff --git a/src/backend/utils/adt/ruleutils.c b/src/backend/utils/adt/ruleutils.c
+index 75ade9d..dbaa2ea 100644
+--- a/src/backend/utils/adt/ruleutils.c
++++ b/src/backend/utils/adt/ruleutils.c
+@@ -3752,6 +3752,16 @@ deparse_context_for(const char *aliasname, Oid relid)
+ 	return list_make1(dpns);
+ }
+ 
++List *
++deparse_oracle_context(Query *query, List **names)
++{
++	deparse_namespace *dpns = palloc0_object(deparse_namespace);
++
++	set_deparse_for_query(dpns, query, NIL);
++	*names = dpns->rtable_names;
++	return list_make1(dpns);
++}
++
+ /*
+  * deparse_context_for_plan_tree - Build deparse context for a Plan tree
+  *
+diff --git a/src/include/nodes/pathnodes.h b/src/include/nodes/pathnodes.h
+index eef8acf..d7a40da 100644
+--- a/src/include/nodes/pathnodes.h
++++ b/src/include/nodes/pathnodes.h
+@@ -500,6 +500,7 @@ struct PlannerInfo
+ 
+ 	/* context holding PlannerInfo */
+ 	MemoryContext planner_cxt pg_node_attr(read_write_ignore);
++	struct HTAB *cardinality_oracle pg_node_attr(read_write_ignore, copy_as_scalar, equal_ignore);
+ 
+ 	/* # of pages in all non-dummy tables of query */
+ 	Cardinality total_table_pages;
+@@ -1073,6 +1074,10 @@ typedef struct RelOptInfo
+ 	List	  **partexprs pg_node_attr(read_write_ignore);
+ 	/* Nullable partition key expressions */
+ 	List	  **nullable_partexprs pg_node_attr(read_write_ignore);
++
++	/* Bound restrictions inherited by this inner-join relation. */
++	List *oracle_clauses pg_node_attr(read_write_ignore, copy_as_scalar, equal_ignore);
++	PlannerInfo *oracle_root pg_node_attr(read_write_ignore, copy_as_scalar, equal_ignore);
+ } RelOptInfo;
+ 
+ /*
+diff --git a/src/include/optimizer/planmain.h b/src/include/optimizer/planmain.h
+index 10a23e2..4f31967 100644
+--- a/src/include/optimizer/planmain.h
++++ b/src/include/optimizer/planmain.h
+@@ -131,4 +131,6 @@ extern void record_plan_function_dependency(PlannerInfo *root, Oid funcid);
+ extern void record_plan_type_dependency(PlannerInfo *root, Oid typid);
+ extern bool extract_query_dependencies_walker(Node *node, PlannerInfo *context);
+ 
++extern PlannedStmt *cardinal_path_plan(PlannerInfo *root, Path *path);
++
+ #endif							/* PLANMAIN_H */
+diff --git a/src/include/utils/ruleutils.h b/src/include/utils/ruleutils.h
+index 5f2ea2e..f560562 100644
+--- a/src/include/utils/ruleutils.h
++++ b/src/include/utils/ruleutils.h
+@@ -37,6 +37,7 @@ extern char *pg_get_constraintdef_command(Oid constraintId);
+ extern char *deparse_expression(Node *expr, List *dpcontext,
+ 								bool forceprefix, bool showimplicit);
+ extern List *deparse_context_for(const char *aliasname, Oid relid);
++extern List *deparse_oracle_context(Query *query, List **names);
+ extern List *deparse_context_for_plan_tree(struct PlannedStmt *pstmt,
+ 										   List *rtable_names);
+ extern List *set_deparse_context_plan(List *dpcontext,
